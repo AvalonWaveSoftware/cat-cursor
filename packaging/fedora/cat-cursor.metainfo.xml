@@ -23,6 +23,11 @@
     <binary>cat-cursor</binary>
   </provides>
   <releases>
+    <release version="1.3.0-6" date="2026-12-25">
+      <description>
+        <p>Fixed Fedora 44 KDE Plasma cursor theme discovery by installing cat-cursor-dot/cat-cursor-blank into ~/.icons alongside ~/.local/share/icons, and added native Wayland ext_idle_notifier_v1 typing detection for "Step aside while I type".</p>
+      </description>
+    </release>
     <release version="1.3.0-5" date="2026-12-25">
       <description>
         <p>Fixed KDE Plasma 6 Wayland arrow hiding by generating native cursors_scalable SVG cursors alongside XCursor binaries, and moved cursor theme switching to a non-blocking background worker to eliminate any FPS impact.</p>

@@ -187,14 +187,39 @@ def run_logic_tests() -> bool:
     head_img = Still.head(BUILTINS[0], 64)
     check("app icon and tray head render", _nonzero_pixels(icon_img) > 4000 and _nonzero_pixels(head_img) > 500)
 
-    # 7. Wayland XCursor generator produces valid multi-size Xcur binaries
-    from .cursor_hide import build_xcursor_bytes
+    # 7. Wayland XCursor + Plasma 6 scalable SVG cursor theme generator
+    from .cursor_hide import BLANK_THEME, DOT_THEME, build_xcursor_bytes, install_cursor_themes
     dot_cur = build_xcursor_bytes(dot=True)
     blank_cur = build_xcursor_bytes(dot=False)
     check(
         "Wayland XCursor dot and blank binaries are valid",
         dot_cur[:4] == b"Xcur" and blank_cur[:4] == b"Xcur" and len(dot_cur) == len(blank_cur) and dot_cur != blank_cur,
     )
+    old_icons = os.environ.get("CATCURSOR_ICONS_DIR")
+    with tempfile.TemporaryDirectory(prefix="catcursor-icons-") as td:
+        os.environ["CATCURSOR_ICONS_DIR"] = td
+        try:
+            install_cursor_themes("breeze_cursors")
+            ok_themes = all(
+                (Path(td) / name / "cursors" / "default").is_file()
+                and (Path(td) / name / "cursors_scalable" / "default" / "default.svg").is_file()
+                and (Path(td) / name / "cursors_scalable" / "default" / "metadata.json").is_file()
+                for name in (DOT_THEME, BLANK_THEME)
+            )
+            check("cursor themes include both XCursor and Plasma 6 SVG", ok_themes)
+        finally:
+            if old_icons is None:
+                os.environ.pop("CATCURSOR_ICONS_DIR", None)
+            else:
+                os.environ["CATCURSOR_ICONS_DIR"] = old_icons
+
+    # 8. Native Wayland ext_idle_notifier_v1 symbols exported from _catshader.so
+    sh_lib = Renderer.shared()._lib
+    has_idle_syms = all(
+        hasattr(sh_lib, sym)
+        for sym in ("wl_idle_start", "wl_idle_is_active", "wl_idle_version", "wl_idle_poll", "wl_idle_stop")
+    )
+    check("native Wayland ext_idle_notifier_v1 symbols present", has_idle_syms)
 
     print("ALL LOGIC TESTS PASSED" if ok else "SOME LOGIC TESTS FAILED")
     return ok

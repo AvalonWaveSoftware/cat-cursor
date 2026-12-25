@@ -736,48 +736,69 @@ class VolumeMonitor:
 
 
 class _IdleTypingMonitor:
-    """Detects non-mouse input activity (typing) via session idle-time resets. Never reads any keycodes."""
+    """Detects typing activity via native Wayland ext_idle_notifier_v1 (zero keyboard access).
+    When KWin reports input resume (or continuous non-idle) while the mouse is stationary, user is typing."""
 
     def __init__(self) -> None:
-        self._last_idle_ms: Optional[int] = None
-        self._last_poll: float = 0.0
-        self._iface = None
-        self._checked = False
+        self._lib = None
+        self._started = False
+        self._last_resumes: int = 0
 
-    def _get_idle_ms(self) -> Optional[int]:
+    def start(self) -> None:
+        if self._started or not is_wayland():
+            return
         try:
-            if not self._checked:
-                self._checked = True
-                from PySide6.QtDBus import QDBusConnection, QDBusInterface
-                bus = QDBusConnection.sessionBus()
-                if bus.isConnected():
-                    iface = QDBusInterface("org.freedesktop.ScreenSaver", "/ScreenSaver", "org.freedesktop.ScreenSaver", bus)
-                    if iface.isValid():
-                        self._iface = iface
-            if self._iface is not None:
-                reply = self._iface.call("GetSessionIdleTime")
-                args = reply.arguments()
-                if args and isinstance(args[0], int):
-                    return int(args[0])
+            from .renderer import Renderer
+            lib = Renderer.shared()._lib
+            lib.wl_idle_start.argtypes = [ctypes.c_int]
+            lib.wl_idle_start.restype = ctypes.c_int
+            lib.wl_idle_is_active.argtypes = []
+            lib.wl_idle_is_active.restype = ctypes.c_int
+            lib.wl_idle_version.argtypes = []
+            lib.wl_idle_version.restype = ctypes.c_int
+            lib.wl_idle_poll.argtypes = [ctypes.POINTER(ctypes.c_int)]
+            lib.wl_idle_poll.restype = ctypes.c_uint64
+            lib.wl_idle_stop.argtypes = []
+            lib.wl_idle_stop.restype = None
+            self._lib = lib
+            if lib.wl_idle_start(150):
+                self._started = True
+                is_idle = ctypes.c_int(0)
+                self._last_resumes = int(lib.wl_idle_poll(ctypes.byref(is_idle)))
         except Exception:
-            self._iface = None
-        return None
+            self._lib = None
+
+    @property
+    def active(self) -> bool:
+        if not self._started or self._lib is None:
+            return False
+        try:
+            return bool(self._lib.wl_idle_is_active())
+        except Exception:
+            return False
 
     def poll_typing_pulse(self, mouse_idle_sec: float) -> bool:
-        now = time.monotonic()
-        if now - self._last_poll < 0.2:
+        if not self._started or self._lib is None or not self.active:
             return False
-        self._last_poll = now
-        idle_ms = self._get_idle_ms()
-        if idle_ms is None:
-            return False
-        prev = self._last_idle_ms
-        self._last_idle_ms = idle_ms
-        # Session idle dropped/stayed very low while mouse has been stationary >0.35s => user is typing
-        if mouse_idle_sec > 0.35:
-            if idle_ms < 260 and (prev is None or idle_ms <= prev):
-                return True
+        is_idle = ctypes.c_int(0)
+        resumes = int(self._lib.wl_idle_poll(ctypes.byref(is_idle)))
+        changed = resumes != self._last_resumes
+        self._last_resumes = resumes
+        # Case 1: Wayland seat resumed from >=150ms idle while mouse has been stationary => keystroke!
+        if changed and mouse_idle_sec > 0.18:
+            return True
+        # Case 2 (v2 input-only idle, immune to media inhibitors): mouse still >0.38s yet seat still active => typing!
+        if is_idle.value == 0 and mouse_idle_sec > 0.38 and int(self._lib.wl_idle_version()) >= 2:
+            return True
         return False
+
+    def stop(self) -> None:
+        if self._started and self._lib is not None:
+            try:
+                self._lib.wl_idle_stop()
+            except Exception:
+                pass
+        self._started = False
 
 
 class PointerTracker:
@@ -818,6 +839,8 @@ class PointerTracker:
             parts.append(f"evdev mouse ({self._evdev.device_count})")
         if self._launches.active:
             parts.append("systemd app-launch")
+        if self._typing.active:
+            parts.append("Wayland idle")
         return " + ".join(parts)
 
     @property
@@ -856,6 +879,7 @@ class PointerTracker:
         # Start pointer-only evdev on both Wayland and X11 for clicks, drags, and hi-res scroll wheel
         self._evdev.start()
         self._launches.start()
+        self._typing.start()
         self._vol.start()
 
     def set_cursor_mode(self, hide: bool, dot: bool) -> None:
@@ -915,6 +939,7 @@ class PointerTracker:
     def stop(self) -> None:
         self._wl_cursor.restore()
         self._vol.stop()
+        self._typing.stop()
         self._launches.stop()
         self._evdev.stop()
         self._kwin.stop()

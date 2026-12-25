@@ -109,9 +109,17 @@ def build_xcursor_bytes(dot: bool, sizes: tuple[int, ...] = (24, 32, 48, 64)) ->
     return file_hdr + b"".join(toc_parts) + b"".join(chunk_parts)
 
 
-def _icons_dir() -> Path:
+def _icons_dirs() -> list[Path]:
+    """Return both ~/.icons (searched by plasma-apply-cursortheme & libXcursor) and ~/.local/share/icons."""
+    override = os.environ.get("CATCURSOR_ICONS_DIR")
+    if override:
+        return [Path(override)]
     data_home = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
-    return data_home / "icons"
+    out: list[Path] = []
+    for p in (Path.home() / ".icons", data_home / "icons"):
+        if p not in out:
+            out.append(p)
+    return out
 
 
 def _saved_theme_file(create_dir: bool = False) -> Path:
@@ -199,6 +207,7 @@ def _read_cursor_size(kind: str) -> int:
 def _apply_cursor_theme(kind: str, theme: str) -> bool:
     try:
         if kind == "kde":
+            ok = False
             tool = shutil.which("plasma-apply-cursortheme")
             if tool:
                 res = subprocess.run(
@@ -207,7 +216,26 @@ def _apply_cursor_theme(kind: str, theme: str) -> bool:
                     stderr=subprocess.DEVNULL,
                     timeout=4.0,
                 )
-                return res.returncode == 0
+                ok = res.returncode == 0
+            if not ok:
+                kwrite = shutil.which("kwriteconfig6") or shutil.which("kwriteconfig5")
+                if kwrite:
+                    res = subprocess.run(
+                        [kwrite, "--file", "kcminputrc", "--group", "Mouse", "--key", "cursorTheme", theme],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0,
+                    )
+                    ok = res.returncode == 0
+                dbus_send = shutil.which("dbus-send")
+                if dbus_send:
+                    subprocess.run(
+                        [
+                            dbus_send, "--session", "--type=signal",
+                            "/KGlobalSettings", "org.kde.KGlobalSettings.notifyChange",
+                            "int32:5", "int32:0",
+                        ],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0,
+                    )
+            return ok
         elif kind == "gnome":
             tool = shutil.which("gsettings")
             if tool:
@@ -235,63 +263,64 @@ def _apply_cursor_theme(kind: str, theme: str) -> bool:
 
 
 def install_cursor_themes(inherits: str) -> None:
-    """Install/update cat-cursor-dot and cat-cursor-blank under ~/.local/share/icons/
+    """Install/update cat-cursor-dot and cat-cursor-blank under ~/.icons and ~/.local/share/icons
     with BOTH XCursor binaries (cursors/) and KDE Plasma 6 scalable SVGs (cursors_scalable/)."""
-    base = _icons_dir()
     inh_list = [t for t in (inherits, "breeze_cursors", "Adwaita", "default") if t and t not in OUR_THEMES]
     inh = ",".join(dict.fromkeys(inh_list))
+    dot_bytes = build_xcursor_bytes(dot=True)
+    blank_bytes = build_xcursor_bytes(dot=False)
 
-    for theme_name, dot in ((DOT_THEME, True), (BLANK_THEME, False)):
-        tdir = base / theme_name
-        cdir = tdir / "cursors"
-        sdir = tdir / "cursors_scalable"
-        sdef = sdir / "default"
-        cdir.mkdir(parents=True, exist_ok=True)
-        sdef.mkdir(parents=True, exist_ok=True)
+    for base in _icons_dirs():
+        for theme_name, dot, data in ((DOT_THEME, True, dot_bytes), (BLANK_THEME, False, blank_bytes)):
+            tdir = base / theme_name
+            cdir = tdir / "cursors"
+            sdir = tdir / "cursors_scalable"
+            sdef = sdir / "default"
+            cdir.mkdir(parents=True, exist_ok=True)
+            sdef.mkdir(parents=True, exist_ok=True)
 
-        index_txt = (
-            "[Icon Theme]\n"
-            f"Name={'Cat Cursor Dot' if dot else 'Cat Cursor Blank'}\n"
-            "Comment=Temporary arrow replacement for Cat Cursor\n"
-            f"Inherits={inh}\n"
-        )
-        (tdir / "index.theme").write_text(index_txt, encoding="utf-8")
+            index_txt = (
+                "[Icon Theme]\n"
+                f"Name={'Cat Cursor Dot' if dot else 'Cat Cursor Blank'}\n"
+                "Comment=Temporary arrow replacement for Cat Cursor\n"
+                f"Inherits={inh}\n"
+            )
+            (tdir / "index.theme").write_text(index_txt, encoding="utf-8")
 
-        # 1. Multi-size XCursor binaries (XWayland, GTK, GNOME, Hyprland, X11)
-        data = build_xcursor_bytes(dot=dot)
-        (cdir / "default").write_bytes(data)
-        for alias in ARROW_NAMES[1:]:
-            link = cdir / alias
-            try:
-                if link.is_symlink() or link.exists():
-                    link.unlink()
-                os.symlink("default", link)
-            except OSError:
-                link.write_bytes(data)
+            # 1. Multi-size XCursor binaries (XWayland, GTK, GNOME, Hyprland, X11)
+            (cdir / "default").write_bytes(data)
+            for alias in ARROW_NAMES[1:]:
+                link = cdir / alias
+                try:
+                    if link.is_symlink() or link.exists():
+                        link.unlink()
+                    os.symlink("default", link)
+                except OSError:
+                    link.write_bytes(data)
 
-        # 2. KDE Plasma 6 native SVG scalable cursors (takes precedence over XCursor in KWin 6!)
-        (sdef / "default.svg").write_text(DOT_SVG if dot else BLANK_SVG, encoding="utf-8")
-        meta = [
-            {
-                "filename": "default.svg",
-                "hotspot_x": 12 if dot else 1,
-                "hotspot_y": 12 if dot else 1,
-                "nominal_size": 24,
-            }
-        ]
-        (sdef / "metadata.json").write_text(json.dumps(meta, indent=4) + "\n", encoding="utf-8")
-        for alias in ARROW_NAMES[1:]:
-            link = sdir / alias
-            try:
-                if link.is_symlink():
-                    link.unlink()
-                elif link.is_dir():
-                    shutil.rmtree(link)
-                elif link.exists():
-                    link.unlink()
-                os.symlink("default", link)
-            except OSError:
-                pass
+            # 2. KDE Plasma 6 native SVG scalable cursors (takes precedence over XCursor in KWin 6!)
+            (sdef / "default.svg").write_text(DOT_SVG if dot else BLANK_SVG, encoding="utf-8")
+            meta = [
+                {
+                    "filename": "default.svg",
+                    "hotspot_x": 12 if dot else 1,
+                    "hotspot_y": 12 if dot else 1,
+                    "nominal_size": 24,
+                }
+            ]
+            (sdef / "metadata.json").write_text(json.dumps(meta, indent=4) + "\n", encoding="utf-8")
+            for alias in ARROW_NAMES[1:]:
+                link = sdir / alias
+                try:
+                    if link.is_symlink():
+                        link.unlink()
+                    elif link.is_dir():
+                        shutil.rmtree(link)
+                    elif link.exists():
+                        link.unlink()
+                    os.symlink("default", link)
+                except OSError:
+                    pass
 
 
 def restore_saved_cursor_theme() -> bool:

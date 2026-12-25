@@ -2,7 +2,7 @@
 
 Name:           cat-cursor
 Version:        1.3.0
-Release:        5%{?dist}
+Release:        6%{?dist}
 Summary:        Animated 3D character that chases your mouse pointer
 
 License:        MIT
@@ -36,8 +36,8 @@ effects, a throwable ball of yarn, and a full Customize Studio window.
 %autosetup
 
 %build
-# Compile native C99 SDF character & superhero spark shader library
-gcc %{optflags} -O3 -fopenmp -shared -fPIC linux/catcursor/_shader.c -lm -o linux/catcursor/_catshader.so
+# Compile native C99 SDF character/spark shader + Wayland ext_idle_notifier_v1 library
+gcc %{optflags} -O3 -fopenmp -shared -fPIC linux/catcursor/_shader.c linux/catcursor/_wlidle.c -lm -ldl -lpthread -o linux/catcursor/_catshader.so
 
 # Generate crisp hicolor PNG icons directly from Cat Cursor's renderer
 mkdir -p build-icons
@@ -100,6 +100,11 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/cat-cursor.desktop
 %{_udevrulesdir}/72-cat-cursor-pointer.rules
 
 %changelog
+* Fri Dec 25 2026 Sean Muilenburg <InsanityGamer@users.noreply.github.com> - 1.3.0-6
+- Install generated cursor themes into ~/.icons as well as ~/.local/share/icons so plasma-apply-cursortheme and libXcursor discover and apply them immediately on Fedora 44
+- Also emit org.kde.KGlobalSettings notifyChange(CursorChanged) so KWin reloads updated SVG cursors immediately
+- Implement native Wayland ext_idle_notifier_v1 typing detection ("Step aside while I type") with zero keyboard device access
+
 * Fri Dec 25 2026 Sean Muilenburg <InsanityGamer@users.noreply.github.com> - 1.3.0-5
 - Generate KDE Plasma 6 native SVG cursors (cursors_scalable/) alongside XCursor binaries so "Hide the normal arrow" overrides Breeze's scalable arrow cleanly
 - Run cursor theme changes asynchronously off the 60fps animation loop (zero FPS drop when toggling)
