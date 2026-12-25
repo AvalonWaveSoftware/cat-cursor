@@ -21,7 +21,7 @@ Your mouse pointer, replaced by a little cat that runs after your mouse. Or a fo
    ```
 3. Launch **Cat Cursor** from your application menu or run `cat-cursor` from a terminal.
 
-- **KDE Plasma Wayland**: Uses `layer-shell-qt` for a click-through transparent overlay, a temporary KWin script over session DBus for smooth global cursor & window-launch tracking, `systemd` user DBus for app-launch loading reactions, and a pointer-only `udev` rule (`72-cat-cursor-pointer.rules`, explicitly excluding keyboards) for out-of-the-box global click, right-click, drag, and standard/hi-res scroll wheel reactions.
+- **KDE Plasma Wayland**: Uses `layer-shell-qt` for a click-through transparent overlay, a temporary KWin script over session DBus for smooth global cursor & window-launch tracking, `systemd` user DBus for app-launch loading reactions, an inherited XCursor overlay theme (`cat-cursor-dot` / `cat-cursor-blank` with a crash-safe `--guard` watchdog) to hide the normal arrow while keeping text/hand/resize cursors intact, and a pointer-only `udev` rule (`72-cat-cursor-pointer.rules`, explicitly excluding keyboards) for out-of-the-box global click, right-click, drag, and standard/hi-res scroll wheel reactions.
 - **X11**: Uses `libX11` / `libXfixes` for global pointer tracking, clicks, and optional cursor hiding.
 - **Build the RPM yourself**: Run `./packaging/fedora/build-rpm.sh` (needs `rpm-build`, `gcc`, `python3-pyside6`, and `desktop-file-utils`). RPMs are written to `dist/`.
 

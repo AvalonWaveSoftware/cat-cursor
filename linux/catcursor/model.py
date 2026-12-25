@@ -23,7 +23,7 @@ from .style import BUILTINS, Animal, Style
 class Settings:
     selected: str = "midnight"
     enabled: bool = True
-    hide_pointer: bool = False
+    hide_pointer: bool = True
     show_dot: bool = True
     hide_typing: bool = True
     naps: bool = True

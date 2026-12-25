@@ -700,17 +700,22 @@ class StudioWindow(QMainWindow):
             v.addWidget(line)
 
         sep()
-        chk_hide = QCheckBox("Hide the normal arrow (X11)")
+        chk_hide = QCheckBox("Hide the normal arrow")
         chk_hide.setChecked(self.model.set.hide_pointer)
         chk_hide.setEnabled(self._can_hide_cursor)
-        chk_hide.toggled.connect(lambda on: self.model.update_setting("hide_pointer", on))
         v.addWidget(chk_hide)
 
         chk_dot = QCheckBox("Show a dot where you click")
         chk_dot.setChecked(self.model.set.show_dot)
-        chk_dot.setEnabled(self._can_hide_cursor)
+        chk_dot.setEnabled(self._can_hide_cursor and self.model.set.hide_pointer)
         chk_dot.toggled.connect(lambda on: self.model.update_setting("show_dot", on))
         v.addWidget(chk_dot)
+
+        def _toggle_hide(on: bool) -> None:
+            self.model.update_setting("hide_pointer", on)
+            chk_dot.setEnabled(self._can_hide_cursor and on)
+
+        chk_hide.toggled.connect(_toggle_hide)
 
         chk_naps = QCheckBox("Nap when I'm away")
         chk_naps.setChecked(self.model.set.naps)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import os
 import signal
 import sys
@@ -196,6 +197,16 @@ def _arg_after(args: list[str], flag: str) -> Optional[str]:
 def main(argv: Optional[list[str]] = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
 
+    # Lightweight crash-guard watchdog & manual restore (runs without creating a Qt GUI)
+    guard_pid = _arg_after(args, "--guard")
+    if guard_pid is not None:
+        from .cursor_hide import run_cursor_guard
+        return run_cursor_guard(int(guard_pid))
+
+    if "--restore-cursor" in args:
+        from .cursor_hide import restore_saved_cursor_theme
+        return 0 if restore_saved_cursor_theme() else 1
+
     if "--version" in args or "-V" in args:
         print(f"Cat Cursor {__version__} (Fedora Linux)")
         return 0
@@ -205,6 +216,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             "Usage: cat-cursor [options]\n"
             "  --background         Start minimized to the system tray\n"
             "  --cursortab          Open Customize directly on the Cursor tab\n"
+            "  --restore-cursor     Restore the system cursor theme and exit\n"
             "  --logictest          Run automated logic & renderer self-tests\n"
             "  --studiotest <dir>   Run automated Studio window test\n"
             "  --sheet <out.png>    Render the full animation & character sheet\n"
@@ -224,8 +236,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     qt_app.setOrganizationName("brocketdesign")
     qt_app.setQuitOnLastWindowClosed(False)
 
-    # Allow Ctrl+C in terminal to quit cleanly
+    # Allow Ctrl+C and SIGTERM to quit cleanly
     signal.signal(signal.SIGINT, lambda *_: qt_app.quit())
+    signal.signal(signal.SIGTERM, lambda *_: qt_app.quit())
 
     if "--icon" in args:
         idx = args.index("--icon")
@@ -259,6 +272,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     # Single-instance check: if already running, bring up its Studio window and exit
     if _notify_running_instance():
         return 0
+
+    from .cursor_hide import restore_saved_cursor_theme
+    atexit.register(restore_saved_cursor_theme)
 
     _controller = CatCursorApp(
         qt_app,

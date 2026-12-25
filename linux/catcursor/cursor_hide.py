@@ -1,0 +1,376 @@
+"""Wayland/Linux XCursor theme generator & crash-safe cursor hider.
+
+Replaces ONLY the default arrow cursor (default / left_ptr / arrow / top_left_arrow)
+with either a crisp dot or a transparent cursor while inheriting all other cursors
+(text I-beam, hand pointer, resize arrows, etc.) from the user's active theme.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import select
+import shutil
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Optional
+
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtGui import QColor, QImage, QPainter, QPen
+
+from .still import Store
+
+DOT_THEME = "cat-cursor-dot"
+BLANK_THEME = "cat-cursor-blank"
+OUR_THEMES = {DOT_THEME, BLANK_THEME}
+ARROW_NAMES = ("default", "left_ptr", "arrow", "top_left_arrow", "left_ptr_watch", "progress")
+XCURSOR_IMAGE_TYPE = 0xFFFD0002
+
+
+def build_xcursor_bytes(dot: bool, sizes: tuple[int, ...] = (24, 32, 48, 64)) -> bytes:
+    """Generate a valid multi-size XCursor binary (32-bit premultiplied ARGB)."""
+    images: list[tuple[int, int, int, bytes]] = []
+    for sz in sizes:
+        img = QImage(sz, sz, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
+        if dot:
+            scale = sz / 24.0
+            p = QPainter(img)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            c = sz * 0.5
+            r_outer = 4.6 * scale
+            r_inner = 3.1 * scale
+            # Subtle dark shadow halo for white backgrounds
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(0, 0, 0, 55))
+            p.drawEllipse(QPointF(c, c), r_outer + 0.9 * scale, r_outer + 0.9 * scale)
+            # Crisp white ring
+            p.setBrush(QColor(255, 255, 255, 250))
+            p.drawEllipse(QPointF(c, c), r_outer, r_outer)
+            # Dark gray center dot
+            p.setBrush(QColor(58, 58, 58, 245))
+            p.drawEllipse(QPointF(c, c), r_inner, r_inner)
+            p.end()
+        raw = bytes(img.constBits())
+        hot = sz // 2 if dot else 0
+        images.append((sz, hot, hot, raw))
+
+    ntoc = len(images)
+    header_size = 16
+    toc_size = ntoc * 12
+    offset = header_size + toc_size
+
+    toc_parts: list[bytes] = []
+    chunk_parts: list[bytes] = []
+    for sz, xhot, yhot, raw in images:
+        toc_parts.append(struct.pack("<III", XCURSOR_IMAGE_TYPE, sz, offset))
+        chunk_hdr = struct.pack(
+            "<IIIIIIIII",
+            36,                 # chunk header bytes
+            XCURSOR_IMAGE_TYPE, # type
+            sz,                 # subtype (nominal size)
+            1,                  # version
+            sz,                 # width
+            sz,                 # height
+            xhot,               # xhot
+            yhot,               # yhot
+            0,                  # delay
+        )
+        chunk = chunk_hdr + raw
+        chunk_parts.append(chunk)
+        offset += len(chunk)
+
+    file_hdr = struct.pack("<4sIII", b"Xcur", header_size, 0x00010000, ntoc)
+    return file_hdr + b"".join(toc_parts) + b"".join(chunk_parts)
+
+
+def _icons_dir() -> Path:
+    data_home = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
+    return data_home / "icons"
+
+
+def _saved_theme_file(create_dir: bool = False) -> Path:
+    if create_dir:
+        return Store.folder() / "saved-cursor-theme.txt"
+    env = os.environ.get("CATCURSOR_DIR")
+    if env:
+        base = Path(env)
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "cat-cursor"
+    return base / "saved-cursor-theme.txt"
+
+
+def _detect_desktop_kind() -> str:
+    desk = (os.environ.get("XDG_CURRENT_DESKTOP", "") + " " + os.environ.get("DESKTOP_SESSION", "")).lower()
+    if "kde" in desk or "plasma" in desk:
+        return "kde"
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return "hyprland"
+    if "gnome" in desk or "ubuntu" in desk or "cinnamon" in desk:
+        return "gnome"
+    if shutil.which("plasma-apply-cursortheme"):
+        return "kde"
+    if shutil.which("gsettings"):
+        return "gnome"
+    return "unknown"
+
+
+def _read_active_cursor_theme(kind: str) -> str:
+    try:
+        if kind == "kde":
+            kread = shutil.which("kreadconfig6") or shutil.which("kreadconfig5")
+            if kread:
+                out = subprocess.check_output(
+                    [kread, "--file", "kcminputrc", "--group", "Mouse", "--key", "cursorTheme"],
+                    stderr=subprocess.DEVNULL, timeout=1.5, text=True,
+                ).strip()
+                if out:
+                    return out
+            rc = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "kcminputrc"
+            if rc.is_file():
+                m = re.search(r"^\s*cursorTheme\s*=\s*(.+)$", rc.read_text(errors="ignore"), re.M)
+                if m and m.group(1).strip():
+                    return m.group(1).strip()
+            return "breeze_cursors"
+        if kind == "gnome":
+            out = subprocess.check_output(
+                ["gsettings", "get", "org.gnome.desktop.interface", "cursor-theme"],
+                stderr=subprocess.DEVNULL, timeout=1.5, text=True,
+            ).strip().strip("'\"")
+            if out:
+                return out
+            return "Adwaita"
+        if kind == "hyprland":
+            return os.environ.get("XCURSOR_THEME", "Adwaita")
+    except Exception:
+        pass
+    return "breeze_cursors" if kind == "kde" else "Adwaita"
+
+
+def _read_cursor_size(kind: str) -> int:
+    try:
+        if kind == "kde":
+            kread = shutil.which("kreadconfig6") or shutil.which("kreadconfig5")
+            if kread:
+                out = subprocess.check_output(
+                    [kread, "--file", "kcminputrc", "--group", "Mouse", "--key", "cursorSize"],
+                    stderr=subprocess.DEVNULL, timeout=1.5, text=True,
+                ).strip()
+                if out.isdigit() and int(out) > 0:
+                    return int(out)
+        elif kind == "gnome":
+            out = subprocess.check_output(
+                ["gsettings", "get", "org.gnome.desktop.interface", "cursor-size"],
+                stderr=subprocess.DEVNULL, timeout=1.5, text=True,
+            ).strip()
+            if out.isdigit() and int(out) > 0:
+                return int(out)
+    except Exception:
+        pass
+    env_sz = os.environ.get("XCURSOR_SIZE", "")
+    return int(env_sz) if env_sz.isdigit() and int(env_sz) > 0 else 24
+
+
+def _apply_cursor_theme(kind: str, theme: str) -> bool:
+    try:
+        if kind == "kde":
+            tool = shutil.which("plasma-apply-cursortheme")
+            if tool:
+                res = subprocess.run(
+                    [tool, theme],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=4.0,
+                )
+                return res.returncode == 0
+        elif kind == "gnome":
+            tool = shutil.which("gsettings")
+            if tool:
+                res = subprocess.run(
+                    [tool, "set", "org.gnome.desktop.interface", "cursor-theme", theme],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.0,
+                )
+                return res.returncode == 0
+        elif kind == "hyprland":
+            tool = shutil.which("hyprctl")
+            if tool:
+                sz = _read_cursor_size(kind)
+                res = subprocess.run(
+                    [tool, "setcursor", theme, str(sz)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.0,
+                )
+                return res.returncode == 0
+    except Exception:
+        pass
+    return False
+
+
+def install_cursor_themes(inherits: str) -> None:
+    """Install/update cat-cursor-dot and cat-cursor-blank under ~/.local/share/icons/."""
+    base = _icons_dir()
+    inh_list = [t for t in (inherits, "breeze_cursors", "Adwaita", "default") if t and t not in OUR_THEMES]
+    inh = ",".join(dict.fromkeys(inh_list))
+
+    for theme_name, dot in ((DOT_THEME, True), (BLANK_THEME, False)):
+        tdir = base / theme_name
+        cdir = tdir / "cursors"
+        cdir.mkdir(parents=True, exist_ok=True)
+        index_txt = (
+            "[Icon Theme]\n"
+            f"Name={'Cat Cursor Dot' if dot else 'Cat Cursor Blank'}\n"
+            "Comment=Temporary arrow replacement for Cat Cursor\n"
+            f"Inherits={inh}\n"
+        )
+        (tdir / "index.theme").write_text(index_txt, encoding="utf-8")
+
+        data = build_xcursor_bytes(dot=dot)
+        primary = cdir / "default"
+        primary.write_bytes(data)
+        for alias in ARROW_NAMES[1:]:
+            link = cdir / alias
+            try:
+                if link.is_symlink() or link.exists():
+                    link.unlink()
+                os.symlink("default", link)
+            except OSError:
+                link.write_bytes(data)
+
+
+def restore_saved_cursor_theme() -> bool:
+    """Restore the user's saved cursor theme (safe to call from main process or --guard)."""
+    sf = _saved_theme_file()
+    kind = _detect_desktop_kind()
+    saved: Optional[str] = None
+    if sf.is_file():
+        try:
+            saved = sf.read_text(encoding="utf-8").strip()
+        except OSError:
+            saved = None
+    if not saved or saved in OUR_THEMES:
+        cur = _read_active_cursor_theme(kind)
+        if cur in OUR_THEMES:
+            saved = "breeze_cursors" if kind == "kde" else "Adwaita"
+        else:
+            saved = None
+
+    ok = True
+    if saved:
+        ok = _apply_cursor_theme(kind, saved)
+    try:
+        sf.unlink()
+    except FileNotFoundError:
+        pass
+    return ok
+
+
+def run_cursor_guard(parent_pid: int) -> int:
+    """Sleeping watchdog process: restores the user's cursor theme if the main app crashes or is killed."""
+    try:
+        if hasattr(os, "pidfd_open"):
+            try:
+                fd = os.pidfd_open(parent_pid, 0)
+                try:
+                    select.select([fd], [], [])
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+        else:
+            while True:
+                try:
+                    os.kill(parent_pid, 0)
+                except OSError:
+                    break
+                time.sleep(0.35)
+    except KeyboardInterrupt:
+        pass
+
+    time.sleep(0.15)
+    if _saved_theme_file().is_file():
+        restore_saved_cursor_theme()
+    return 0
+
+
+class WaylandCursorHider:
+    """Switches the Wayland cursor theme between the user's real theme, cat-cursor-dot, and cat-cursor-blank."""
+
+    def __init__(self) -> None:
+        self._kind = _detect_desktop_kind()
+        self._mode = "own"
+        self._guard_proc: Optional[subprocess.Popen] = None
+        self._themes_ready = False
+
+    @property
+    def available(self) -> bool:
+        if self._kind == "kde":
+            return bool(shutil.which("plasma-apply-cursortheme"))
+        if self._kind == "gnome":
+            return bool(shutil.which("gsettings"))
+        if self._kind == "hyprland":
+            return bool(shutil.which("hyprctl"))
+        return False
+
+    def _ensure_saved_and_themes(self) -> str:
+        sf = _saved_theme_file()
+        saved = ""
+        if sf.is_file():
+            try:
+                saved = sf.read_text(encoding="utf-8").strip()
+            except OSError:
+                saved = ""
+        if not saved or saved in OUR_THEMES:
+            cur = _read_active_cursor_theme(self._kind)
+            saved = cur if (cur and cur not in OUR_THEMES) else ("breeze_cursors" if self._kind == "kde" else "Adwaita")
+            try:
+                _saved_theme_file(create_dir=True).write_text(saved + "\n", encoding="utf-8")
+            except OSError:
+                pass
+        if not self._themes_ready:
+            install_cursor_themes(saved)
+            self._themes_ready = True
+        return saved
+
+    def _spawn_guard(self) -> None:
+        if self._guard_proc is not None and self._guard_proc.poll() is None:
+            return
+        try:
+            exe = shutil.which("cat-cursor")
+            if exe:
+                cmd = [exe, "--guard", str(os.getpid())]
+            else:
+                cmd = [sys.executable, "-m", "catcursor.app", "--guard", str(os.getpid())]
+            self._guard_proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            pass
+
+    def set_mode(self, hide: bool, dot: bool) -> None:
+        if not self.available:
+            return
+        want = "own" if not hide else ("dot" if dot else "blank")
+        if want == self._mode:
+            return
+        if want == "own":
+            self.restore()
+            return
+        self._ensure_saved_and_themes()
+        self._spawn_guard()
+        theme = DOT_THEME if want == "dot" else BLANK_THEME
+        if _apply_cursor_theme(self._kind, theme):
+            self._mode = want
+
+    def restore(self) -> None:
+        if self._mode != "own" or _saved_theme_file().is_file():
+            restore_saved_cursor_theme()
+        self._mode = "own"

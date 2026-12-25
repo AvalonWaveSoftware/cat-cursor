@@ -187,6 +187,15 @@ def run_logic_tests() -> bool:
     head_img = Still.head(BUILTINS[0], 64)
     check("app icon and tray head render", _nonzero_pixels(icon_img) > 4000 and _nonzero_pixels(head_img) > 500)
 
+    # 7. Wayland XCursor generator produces valid multi-size Xcur binaries
+    from .cursor_hide import build_xcursor_bytes
+    dot_cur = build_xcursor_bytes(dot=True)
+    blank_cur = build_xcursor_bytes(dot=False)
+    check(
+        "Wayland XCursor dot and blank binaries are valid",
+        dot_cur[:4] == b"Xcur" and blank_cur[:4] == b"Xcur" and len(dot_cur) == len(blank_cur) and dot_cur != blank_cur,
+    )
+
     print("ALL LOGIC TESTS PASSED" if ok else "SOME LOGIC TESTS FAILED")
     return ok
 

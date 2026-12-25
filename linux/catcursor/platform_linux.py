@@ -16,6 +16,7 @@ from typing import Optional
 from PySide6.QtCore import QObject, SLOT, QTimer, Slot
 from PySide6.QtGui import QCursor, QGuiApplication, QWindow
 
+from .cursor_hide import WaylandCursorHider
 from .follower import MouseSample
 from .maths import V2
 
@@ -718,6 +719,7 @@ class PointerTracker:
         self._evdev = _EvdevMouseListener()
         self._launches = _AppLaunchMonitor(self._on_app_launch)
         self._vol = VolumeMonitor()
+        self._wl_cursor = WaylandCursorHider()
         self._hyprctl = shutil.which("hyprctl") if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") else None
         self._pos_x: float = 400.0
         self._pos_y: float = 400.0
@@ -746,6 +748,10 @@ class PointerTracker:
 
     @property
     def can_hide_cursor(self) -> bool:
+        return self._x11.active or self._wl_cursor.available
+
+    @property
+    def uses_software_dot(self) -> bool:
         return self._x11.active
 
     def _on_kwin_pos(self, x: float, y: float) -> None:
@@ -778,8 +784,11 @@ class PointerTracker:
         self._launches.start()
         self._vol.start()
 
-    def set_cursor_hidden(self, hide: bool) -> None:
-        self._x11.set_cursor_hidden(hide)
+    def set_cursor_mode(self, hide: bool, dot: bool) -> None:
+        if self._x11.active:
+            self._x11.set_cursor_hidden(hide)
+        else:
+            self._wl_cursor.set_mode(hide, dot)
 
     def sample(self, screen_x: float, screen_y: float, screen_w: float, screen_h: float) -> MouseSample:
         self._screen_h = max(1.0, screen_h)
@@ -830,6 +839,7 @@ class PointerTracker:
         return m
 
     def stop(self) -> None:
+        self._wl_cursor.restore()
         self._vol.stop()
         self._launches.stop()
         self._evdev.stop()

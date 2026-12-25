@@ -2,7 +2,7 @@
 
 Name:           cat-cursor
 Version:        1.3.0
-Release:        2%{?dist}
+Release:        3%{?dist}
 Summary:        Animated 3D character that chases your mouse pointer
 
 License:        MIT
@@ -100,6 +100,10 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/cat-cursor.desktop
 %{_udevrulesdir}/72-cat-cursor-pointer.rules
 
 %changelog
+* Fri Dec 25 2026 Sean Muilenburg <InsanityGamer@users.noreply.github.com> - 1.3.0-3
+- Add native Wayland "Hide the normal arrow" and "Show a dot where you click" via inherited XCursor themes (cat-cursor-dot / cat-cursor-blank)
+- Add crash-safe --guard watchdog and --restore-cursor recovery command
+
 * Fri Dec 25 2026 Sean Muilenburg <InsanityGamer@users.noreply.github.com> - 1.3.0-2
 - Ship pointer-only udev rule (72-cat-cursor-pointer.rules) for out-of-the-box Wayland click, right-click, drag, and scroll reactions (excluding keyboards)
 - Add REL_WHEEL_HI_RES / free-spin wheel support and mouse hotplug rescanning

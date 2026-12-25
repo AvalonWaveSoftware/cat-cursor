@@ -249,7 +249,7 @@ class OverlayWindow(QWidget):
         self._last_mouse = m
 
         if self.tracker.can_hide_cursor:
-            self.tracker.set_cursor_hidden(self.model.set.hide_pointer)
+            self.tracker.set_cursor_mode(self.model.set.hide_pointer, self.model.set.show_dot)
 
         k = self.model.set.size / 100.0
         self.follower.size = k
@@ -348,7 +348,7 @@ class OverlayWindow(QWidget):
         if self._char_img is not None:
             painter.drawImage(self._char_rect.topLeft(), self._char_img)
 
-        if self.model.set.show_dot and self.tracker.can_hide_cursor and self.model.set.hide_pointer:
+        if self.model.set.show_dot and self.tracker.uses_software_dot and self.model.set.hide_pointer:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             dx = self._last_mouse.p.x
             dy = float(self.height()) - self._last_mouse.p.y
