@@ -72,11 +72,37 @@ def run_logic_tests() -> bool:
     f.step(dt, MouseSample(p=V2(f.pos.x + 20.0, f.pos.y), left=True, left_clicks=1))
     check("left click triggers paw tap", f.anim.act is Act.LEFT_PAW and f.cue is Act.LEFT_PAW)
 
+    # Drag (hold left button and move > 6px) -> DRAG
+    drag_p = V2(f.pos.x + 20.0, f.pos.y)
+    for i in range(1, 10):
+        f.step(dt, MouseSample(p=V2(drag_p.x + i * 4.0, drag_p.y), left=True))
+    check("drag triggers drag animation", f.anim.act is Act.DRAG, f"act={f.anim.act}")
+
+    # Release and right click -> RIGHT_PAW
+    for _ in range(35):
+        f.step(dt, MouseSample(p=V2(f.pos.x, f.pos.y)))
+    f.step(dt, MouseSample(p=V2(f.pos.x, f.pos.y), right=True, right_clicks=1))
+    check("right click triggers right paw tap", f.anim.act is Act.RIGHT_PAW and f.cue is Act.RIGHT_PAW)
+
+    # Release and middle/other click -> BOTH_PAWS
+    for _ in range(35):
+        f.step(dt, MouseSample(p=V2(f.pos.x, f.pos.y)))
+    f.step(dt, MouseSample(p=V2(f.pos.x, f.pos.y), other=True, other_clicks=1))
+    check("middle click triggers both paws", f.anim.act is Act.BOTH_PAWS and f.cue is Act.BOTH_PAWS)
+
     # Release and scroll -> ROLL
     for _ in range(35):
         f.step(dt, MouseSample(p=V2(f.pos.x, f.pos.y)))
     f.step(dt, MouseSample(p=V2(f.pos.x, f.pos.y), scroll=6.0))
     check("scroll triggers roll", f.anim.act is Act.ROLL)
+
+    # Busy (opening an app) -> LOADING (mouse stationary while waiting for app)
+    still_p = V2(f.pos.x, f.pos.y)
+    for _ in range(90):
+        f.step(dt, MouseSample(p=still_p))
+    for _ in range(10):
+        f.step(dt, MouseSample(p=still_p, busy=True))
+    check("opening an app triggers loading spinner", f.anim.act is Act.LOADING, f"act={f.anim.act}")
 
     # Volume change -> MEOW
     f.step(dt, MouseSample(p=V2(f.pos.x, f.pos.y), volume=0.75))

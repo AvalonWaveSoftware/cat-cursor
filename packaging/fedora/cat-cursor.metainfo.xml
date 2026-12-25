@@ -23,6 +23,11 @@
     <binary>cat-cursor</binary>
   </provides>
   <releases>
+    <release version="1.3.0-2" date="2026-12-25">
+      <description>
+        <p>Full Wayland reaction parity: added pointer-only udev rule for out-of-the-box click, right-click, drag, and standard/hi-res scroll wheel animations, plus systemd/KWin app-launch loading spinner and popup menu shrink reactions.</p>
+      </description>
+    </release>
     <release version="1.3.0" date="2026-12-25">
       <description>
         <p>First native Fedora Linux release with KDE Plasma Wayland (LayerShellQt + KWin) and X11 support, all 18 characters including 6 superheroes with powers, sound effects, and Customize Studio.</p>

@@ -1,4 +1,4 @@
-"""Linux desktop integration: LayerShellQt Wayland overlay, KDE KWin/X11/evdev pointer tracking, PipeWire volume."""
+"""Linux desktop integration: LayerShellQt Wayland overlay, KDE KWin/X11/evdev pointer tracking, app-launch & PipeWire volume."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QObject, QPointF, QTimer, Slot
+from PySide6.QtCore import QObject, SLOT, QTimer, Slot
 from PySide6.QtGui import QCursor, QGuiApplication, QWindow
 
 from .follower import MouseSample
@@ -110,26 +110,38 @@ class LayerShellHelper:
 
 
 class _KWinCursorReceiver(QObject):
-    """DBus endpoint receiving global pointer coordinates from a temporary KWin script."""
+    """DBus endpoint receiving cursor coords, app window launches, and popup menu state from KWin."""
 
-    def __init__(self, on_pos, parent: Optional[QObject] = None) -> None:
+    def __init__(self, on_pos, on_window_added, on_menu, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
         self._on_pos = on_pos
+        self._on_window_added = on_window_added
+        self._on_menu = on_menu
 
     @Slot(int, int)
     def SetPos(self, x: int, y: int) -> None:
         self._on_pos(float(x), float(y))
 
+    @Slot()
+    def WindowAdded(self) -> None:
+        self._on_window_added()
+
+    @Slot(bool)
+    def SetMenuOpen(self, open_: bool) -> None:
+        self._on_menu(bool(open_))
+
 
 class _KWinWaylandBridge:
-    """Loads a tiny temporary KWin JS script over Session DBus to track global cursorPos on KDE Plasma Wayland."""
+    """Loads a temporary KWin JS script over Session DBus for global cursorPos, window launches, and popup menus."""
 
     SERVICE = "org.catcursor.App"
     PATH = "/Cursor"
     SCRIPT_NAME = "catcursor_pointer_bridge"
 
-    def __init__(self, on_pos) -> None:
+    def __init__(self, on_pos, on_window_added, on_menu) -> None:
         self._on_pos = on_pos
+        self._on_window_added = on_window_added
+        self._on_menu = on_menu
         self._receiver: Optional[_KWinCursorReceiver] = None
         self._script_file: Optional[Path] = None
         self._active: bool = False
@@ -142,14 +154,14 @@ class _KWinWaylandBridge:
         if not is_wayland() or not is_kde():
             return False
         try:
-            from PySide6.QtDBus import QDBusConnection, QDBusInterface, QDBusReply
+            from PySide6.QtDBus import QDBusConnection, QDBusInterface
 
             bus = QDBusConnection.sessionBus()
             if not bus.isConnected():
                 return False
 
             bus.registerService(self.SERVICE)
-            self._receiver = _KWinCursorReceiver(self._on_pos)
+            self._receiver = _KWinCursorReceiver(self._on_pos, self._on_window_added, self._on_menu)
             bus.registerObject(
                 self.PATH,
                 self._receiver,
@@ -160,11 +172,10 @@ class _KWinWaylandBridge:
             if not iface.isValid():
                 return False
 
-            # Unload stale copy if a previous run crashed
             iface.call("unloadScript", self.SCRIPT_NAME)
 
             js = (
-                "var lastX = -99999, lastY = -99999;\n"
+                "var lastX = -99999, lastY = -99999, popups = 0;\n"
                 "function sendPos() {\n"
                 "  var p = workspace.cursorPos;\n"
                 "  if (!p) return;\n"
@@ -177,6 +188,21 @@ class _KWinWaylandBridge:
                 "if (workspace.cursorPosChanged) {\n"
                 "  workspace.cursorPosChanged.connect(sendPos);\n"
                 "}\n"
+                "if (workspace.windowAdded) {\n"
+                "  workspace.windowAdded.connect(function(w) {\n"
+                "    if (!w) return;\n"
+                "    if (w.popupWindow) {\n"
+                "      popups++;\n"
+                f'      callDBus("{self.SERVICE}", "{self.PATH}", "", "SetMenuOpen", true);\n'
+                "      w.closed.connect(function() {\n"
+                "        popups = Math.max(0, popups - 1);\n"
+                f'        callDBus("{self.SERVICE}", "{self.PATH}", "", "SetMenuOpen", popups > 0);\n'
+                "      });\n"
+                "    } else if (!w.skipTaskbar && !w.specialWindow && w.caption !== 'Cat Cursor Overlay' && w.caption !== 'Cat Cursor') {\n"
+                f'      callDBus("{self.SERVICE}", "{self.PATH}", "", "WindowAdded");\n'
+                "    }\n"
+                "  });\n"
+                "}\n"
                 "sendPos();\n"
             )
             fd, tmp_name = tempfile.mkstemp(prefix="catcursor-kwin-", suffix=".js")
@@ -187,7 +213,6 @@ class _KWinWaylandBridge:
             reply = iface.call("loadScript", str(self._script_file), self.SCRIPT_NAME)
             script_id = reply.arguments()[0] if reply.arguments() else -1
             if isinstance(script_id, int) and script_id >= 0:
-                # Start either via /Scripting start() or /Scripting/Script<id> run()
                 s_iface = QDBusInterface("org.kde.KWin", f"/Scripting/Script{script_id}", "org.kde.kwin.Script", bus)
                 if s_iface.isValid():
                     s_iface.call("run")
@@ -222,15 +247,110 @@ class _KWinWaylandBridge:
         self._receiver = None
 
 
+class _AppLaunchMonitor(QObject):
+    """Detects desktop application launches via systemd user session DBus (app-*.scope / app-*.service)."""
+
+    def __init__(self, on_launch, parent: Optional[QObject] = None) -> None:
+        super().__init__(parent)
+        self._on_launch = on_launch
+        self.active = False
+
+    def start(self) -> bool:
+        try:
+            from PySide6.QtDBus import QDBusConnection, QDBusInterface
+
+            bus = QDBusConnection.sessionBus()
+            if not bus.isConnected():
+                return False
+            mgr = QDBusInterface(
+                "org.freedesktop.systemd1",
+                "/org/freedesktop/systemd1",
+                "org.freedesktop.systemd1.Manager",
+                bus,
+            )
+            if not mgr.isValid():
+                return False
+            mgr.call("Subscribe")
+            ok1 = bus.connect(
+                "org.freedesktop.systemd1",
+                "/org/freedesktop/systemd1",
+                "org.freedesktop.systemd1.Manager",
+                "JobNew",
+                self,
+                SLOT("on_job_new(uint,QDBusObjectPath,QString)"),
+            )
+            ok2 = bus.connect(
+                "org.freedesktop.systemd1",
+                "/org/freedesktop/systemd1",
+                "org.freedesktop.systemd1.Manager",
+                "UnitNew",
+                self,
+                SLOT("on_unit_new(QString,QDBusObjectPath)"),
+            )
+            self.active = bool(ok1 or ok2)
+            return self.active
+        except Exception:
+            self.active = False
+            return False
+
+    @staticmethod
+    def _is_user_app_unit(unit: str) -> bool:
+        if not unit.startswith("app-"):
+            return False
+        low = unit.lower()
+        for ignore in ("cat-cursor", "catcursor", "xdg-desktop-portal", "kwallet", "kglobalaccel", "plasmashell", "kwin", "dbus"):
+            if ignore in low:
+                return False
+        return unit.endswith(".scope") or unit.endswith(".service")
+
+    @Slot("uint", "QDBusObjectPath", str)
+    def on_job_new(self, _job_id: int, _path, unit: str) -> None:
+        if self._is_user_app_unit(unit):
+            self._on_launch()
+
+    @Slot(str, "QDBusObjectPath")
+    def on_unit_new(self, unit: str, _path) -> None:
+        if self._is_user_app_unit(unit):
+            self._on_launch()
+
+    def stop(self) -> None:
+        if not self.active:
+            return
+        try:
+            from PySide6.QtDBus import QDBusConnection
+            bus = QDBusConnection.sessionBus()
+            if bus.isConnected():
+                bus.disconnect(
+                    "org.freedesktop.systemd1",
+                    "/org/freedesktop/systemd1",
+                    "org.freedesktop.systemd1.Manager",
+                    "JobNew",
+                    self,
+                    SLOT("on_job_new(uint,QDBusObjectPath,QString)"),
+                )
+                bus.disconnect(
+                    "org.freedesktop.systemd1",
+                    "/org/freedesktop/systemd1",
+                    "org.freedesktop.systemd1.Manager",
+                    "UnitNew",
+                    self,
+                    SLOT("on_unit_new(QString,QDBusObjectPath)"),
+                )
+        except Exception:
+            pass
+        self.active = False
+
+
 class _EvdevMouseListener:
-    """Optional pointer-only evdev listener (mouse buttons & scroll on Wayland when user is in 'input' group).
-    Strictly ignores keyboard devices; never reads keycodes."""
+    """Pointer-only evdev listener for global clicks, right-clicks, drag holds, and standard/hi-res scroll wheel.
+    Explicitly rejects any keyboard device (KEY_A) and hotplug-rescans for mice."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self.active = False
+        self.device_count = 0
         self._left = False
         self._right = False
         self._other = False
@@ -241,13 +361,13 @@ class _EvdevMouseListener:
         self._rel_dx = 0.0
         self._rel_dy = 0.0
 
-    def start(self) -> bool:
-        try:
-            import evdev
-            from evdev import ecodes
-        except Exception:
-            return False
+    @staticmethod
+    def _open_pointer_devices():
+        import evdev
+        from evdev import ecodes
 
+        rel_wheel_hi = getattr(ecodes, "REL_WHEEL_HI_RES", 11)
+        rel_hwheel_hi = getattr(ecodes, "REL_HWHEEL_HI_RES", 12)
         devices = []
         for path in evdev.list_devices():
             try:
@@ -255,35 +375,93 @@ class _EvdevMouseListener:
                 caps = dev.capabilities()
                 keys = set(caps.get(ecodes.EV_KEY, []))
                 rels = set(caps.get(ecodes.EV_REL, []))
-                # Only open mouse/touchpad devices with BTN_LEFT and relative/wheel axes — never keyboards
-                if ecodes.BTN_LEFT in keys and (ecodes.REL_X in rels or ecodes.REL_WHEEL in rels):
-                    devices.append(dev)
+                abss = {a[0] if isinstance(a, tuple) else a for a in caps.get(ecodes.EV_ABS, [])}
+                # Strictly pointer devices only: must have BTN_LEFT, pointer axes, and NEVER keyboard letter keys
+                is_pointer = (
+                    ecodes.BTN_LEFT in keys
+                    and ecodes.KEY_A not in keys
+                    and (ecodes.REL_X in rels or ecodes.REL_WHEEL in rels or ecodes.ABS_X in abss)
+                )
+                if is_pointer:
+                    has_hi_res = (rel_wheel_hi in rels) or (rel_hwheel_hi in rels)
+                    devices.append((dev, has_hi_res))
                 else:
                     dev.close()
             except Exception:
                 continue
+        return devices
 
-        if not devices:
+    def start(self) -> bool:
+        try:
+            import evdev  # noqa: F401
+        except Exception:
             return False
 
-        self.active = True
+        devices = self._open_pointer_devices()
+        self.device_count = len(devices)
+        self.active = self.device_count > 0
         self._stop.clear()
+        # Run listener thread even if 0 devices initially so hotplugged / newly permitted mice appear automatically
         self._thread = threading.Thread(target=self._loop, args=(devices,), daemon=True, name="catcursor-evdev")
         self._thread.start()
-        return True
+        return self.active
 
-    def _loop(self, devices) -> None:
+    def _loop(self, initial_devices) -> None:
         import select
         from evdev import ecodes
 
-        fd_map = {d.fd: d for d in devices}
+        rel_wheel_hi = getattr(ecodes, "REL_WHEEL_HI_RES", 11)
+        rel_hwheel_hi = getattr(ecodes, "REL_HWHEEL_HI_RES", 12)
+        other_btns = {
+            ecodes.BTN_MIDDLE,
+            getattr(ecodes, "BTN_SIDE", 275),
+            getattr(ecodes, "BTN_EXTRA", 276),
+        }
+
+        fd_map: dict[int, tuple] = {d.fd: (d, hi) for d, hi in initial_devices}
+        last_scan = time.monotonic()
+
         try:
             while not self._stop.is_set():
-                r, _, _ = select.select(list(fd_map.keys()), [], [], 0.1)
+                now = time.monotonic()
+                if (not fd_map and now - last_scan >= 2.0) or (now - last_scan >= 8.0):
+                    last_scan = now
+                    known_paths = {d.path for d, _ in fd_map.values()}
+                    for dev, hi in self._open_pointer_devices():
+                        if dev.path in known_paths:
+                            dev.close()
+                        else:
+                            fd_map[dev.fd] = (dev, hi)
+                    self.device_count = len(fd_map)
+                    self.active = self.device_count > 0
+
+                if not fd_map:
+                    self._stop.wait(0.25)
+                    continue
+
+                try:
+                    r, _, _ = select.select(list(fd_map.keys()), [], [], 0.1)
+                except OSError:
+                    # Clean up closed descriptors
+                    for fd in list(fd_map.keys()):
+                        dev, _ = fd_map[fd]
+                        try:
+                            os.fstat(fd)
+                        except OSError:
+                            fd_map.pop(fd, None)
+                            try:
+                                dev.close()
+                            except Exception:
+                                pass
+                    self.device_count = len(fd_map)
+                    self.active = self.device_count > 0
+                    continue
+
                 for fd in r:
-                    dev = fd_map.get(fd)
-                    if dev is None:
+                    entry = fd_map.get(fd)
+                    if entry is None:
                         continue
+                    dev, has_hi_res = entry
                     try:
                         for ev in dev.read():
                             with self._lock:
@@ -297,14 +475,18 @@ class _EvdevMouseListener:
                                         if down and not self._right:
                                             self._right_clicks += 1
                                         self._right = down
-                                    elif ev.code == ecodes.BTN_MIDDLE:
+                                    elif ev.code in other_btns:
                                         if down and not self._other:
                                             self._other_clicks += 1
                                         self._other = down
                                 elif ev.type == ecodes.EV_REL:
-                                    if ev.code == ecodes.REL_WHEEL:
+                                    if ev.code == rel_wheel_hi:
+                                        self._scroll += (ev.value / 120.0) * 6.0
+                                    elif ev.code == rel_hwheel_hi:
+                                        self._scroll += (ev.value / 120.0) * 4.0
+                                    elif ev.code == ecodes.REL_WHEEL and not has_hi_res:
                                         self._scroll += ev.value * 6.0
-                                    elif ev.code == ecodes.REL_HWHEEL:
+                                    elif ev.code == ecodes.REL_HWHEEL and not has_hi_res:
                                         self._scroll += ev.value * 4.0
                                     elif ev.code == ecodes.REL_X:
                                         self._rel_dx += ev.value
@@ -312,10 +494,16 @@ class _EvdevMouseListener:
                                         self._rel_dy += ev.value
                     except OSError:
                         fd_map.pop(fd, None)
+                        try:
+                            dev.close()
+                        except Exception:
+                            pass
+                        self.device_count = len(fd_map)
+                        self.active = self.device_count > 0
         finally:
-            for d in devices:
+            for dev, _ in fd_map.values():
                 try:
-                    d.close()
+                    dev.close()
                 except Exception:
                     pass
 
@@ -340,6 +528,7 @@ class _EvdevMouseListener:
             self._thread.join(timeout=0.5)
             self._thread = None
         self.active = False
+        self.device_count = 0
 
 
 class _X11Backend:
@@ -412,7 +601,6 @@ class _X11Backend:
         if not ok:
             return None
         m = mask.value
-        # Button1Mask=1<<8, Button2Mask=1<<9, Button3Mask=1<<10
         left = bool(m & (1 << 8))
         other = bool(m & (1 << 9))
         right = bool(m & (1 << 10))
@@ -522,23 +710,39 @@ class VolumeMonitor:
 
 
 class PointerTracker:
-    """Unified Fedora Linux pointer/click/scroll/volume tracker across KDE Wayland, Hyprland, X11, and evdev."""
+    """Unified Fedora Linux pointer/click/drag/scroll/app-launch/volume tracker."""
 
     def __init__(self) -> None:
         self._x11 = _X11Backend()
-        self._kwin = _KWinWaylandBridge(self._on_kwin_pos)
+        self._kwin = _KWinWaylandBridge(self._on_kwin_pos, self._on_window_added, self._on_menu_open)
         self._evdev = _EvdevMouseListener()
+        self._launches = _AppLaunchMonitor(self._on_app_launch)
         self._vol = VolumeMonitor()
         self._hyprctl = shutil.which("hyprctl") if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") else None
         self._pos_x: float = 400.0
         self._pos_y: float = 400.0
         self._has_kwin_pos: bool = False
         self._screen_h: float = 1080.0
-        self._backend_name: str = "Qt"
+        self._busy_until: float = 0.0
+        self._menu_open: bool = False
 
     @property
     def backend_name(self) -> str:
-        return self._backend_name
+        parts: list[str] = []
+        if self._x11.active:
+            parts.append("X11")
+        elif self._kwin.active:
+            parts.append("KDE Plasma Wayland (KWin)")
+        elif self._hyprctl:
+            parts.append("Hyprland Wayland")
+        else:
+            parts.append("Wayland (Qt)" if is_wayland() else "Qt")
+
+        if self._evdev.active:
+            parts.append(f"evdev mouse ({self._evdev.device_count})")
+        if self._launches.active:
+            parts.append("systemd app-launch")
+        return " + ".join(parts)
 
     @property
     def can_hide_cursor(self) -> bool:
@@ -549,24 +753,29 @@ class PointerTracker:
         self._pos_y = y
         self._has_kwin_pos = True
 
+    def _on_app_launch(self) -> None:
+        self._busy_until = max(self._busy_until, time.monotonic() + 8.0)
+
+    def _on_window_added(self) -> None:
+        now = time.monotonic()
+        if now < self._busy_until:
+            self._busy_until = min(self._busy_until, now + 0.9)
+        else:
+            self._busy_until = now + 1.4
+
+    def _on_menu_open(self, open_: bool) -> None:
+        self._menu_open = open_
+
     def start(self, screen_h: float) -> None:
         self._screen_h = max(1.0, screen_h)
         qp = QCursor.pos()
         self._pos_x, self._pos_y = float(qp.x()), float(qp.y())
 
-        parts: list[str] = []
-        if self._x11.start():
-            parts.append("X11")
-        else:
-            if self._kwin.start():
-                parts.append("KDE Plasma Wayland (KWin)")
-            elif self._hyprctl:
-                parts.append("Hyprland Wayland")
-            if self._evdev.start():
-                parts.append("evdev mouse")
-        if not parts:
-            parts.append("Wayland (Qt)" if is_wayland() else "Qt")
-        self._backend_name = " + ".join(parts)
+        if not self._x11.start():
+            self._kwin.start()
+        # Start pointer-only evdev on both Wayland and X11 for clicks, drags, and hi-res scroll wheel
+        self._evdev.start()
+        self._launches.start()
         self._vol.start()
 
     def set_cursor_hidden(self, hide: bool) -> None:
@@ -598,25 +807,31 @@ class PointerTracker:
                     px, py = float(qp.x()), float(qp.y())
                     self._pos_x, self._pos_y = px, py
 
-            if self._evdev.active:
-                l, r, o, lc, rc, oc, sc, rdx, rdy = self._evdev.drain()
-                m.left, m.right, m.other = l, r, o
-                m.left_clicks, m.right_clicks, m.other_clicks = lc, rc, oc
-                m.scroll = sc
-                if not self._has_kwin_pos and not self._hyprctl and (rdx != 0.0 or rdy != 0.0):
-                    px = max(screen_x, min(screen_x + screen_w, self._pos_x + rdx))
-                    py = max(screen_y, min(screen_y + screen_h, self._pos_y + rdy))
-                    self._pos_x, self._pos_y = px, py
+        if self._evdev.active:
+            l, r, o, lc, rc, oc, sc, rdx, rdy = self._evdev.drain()
+            m.left = m.left or l
+            m.right = m.right or r
+            m.other = m.other or o
+            m.left_clicks = max(m.left_clicks, lc)
+            m.right_clicks = max(m.right_clicks, rc)
+            m.other_clicks = max(m.other_clicks, oc)
+            m.scroll += sc
+            if not self._x11.active and not self._has_kwin_pos and not self._hyprctl and (rdx != 0.0 or rdy != 0.0):
+                px = max(screen_x, min(screen_x + screen_w, self._pos_x + rdx))
+                py = max(screen_y, min(screen_y + screen_h, self._pos_y + rdy))
+                self._pos_x, self._pos_y = px, py
 
-        # Convert global screen Y-down coordinates into overlay-local Y-up coordinates
         local_x = px - screen_x
         local_y_up = screen_h - (py - screen_y)
         m.p = V2(local_x, local_y_up)
         m.volume = self._vol.pop_event()
+        m.busy = time.monotonic() < self._busy_until
+        m.small = self._menu_open
         return m
 
     def stop(self) -> None:
         self._vol.stop()
+        self._launches.stop()
         self._evdev.stop()
         self._kwin.stop()
         self._x11.stop()

@@ -750,11 +750,13 @@ class StudioWindow(QMainWindow):
 
         guide = QLabel(
             "Click: taps with a paw\n"
+            "Right click: taps with the other paw\n"
             "Drag: pulls with both paws\n"
             "Scroll: rolls up\n"
             "Volume keys: talks\n"
             "Gentle shake: purrs\n"
             "Hard shake: gets dizzy\n"
+            "An app opening: waits with you\n"
             "Left alone: sits, then sleeps"
         )
         guide.setStyleSheet("color: #555555; font-size: 11.5px;")

@@ -2,7 +2,7 @@
 
 Name:           cat-cursor
 Version:        1.3.0
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        Animated 3D character that chases your mouse pointer
 
 License:        MIT
@@ -16,10 +16,10 @@ BuildRequires:  desktop-file-utils
 
 Requires:       python3 >= 3.10
 Requires:       python3-pyside6
+Requires:       python3-evdev
 Requires:       qt6-qtwayland
 Requires:       qt6-qtmultimedia
 Requires:       layer-shell-qt
-Recommends:     python3-evdev
 Recommends:     pulseaudio-utils
 Recommends:     wireplumber
 
@@ -67,11 +67,23 @@ desktop-file-install --dir=%{buildroot}%{_datadir}/applications packaging/fedora
 install -d %{buildroot}%{_datadir}/metainfo
 install -p -m 0644 packaging/fedora/cat-cursor.metainfo.xml %{buildroot}%{_datadir}/metainfo/cat-cursor.metainfo.xml
 
+# Pointer-only udev rule (enables clicks, right-clicks, drag & scroll on Wayland without keyboard access)
+install -d %{buildroot}%{_udevrulesdir}
+install -p -m 0644 packaging/fedora/72-cat-cursor-pointer.rules %{buildroot}%{_udevrulesdir}/72-cat-cursor-pointer.rules
+
 # Application icons
 for sz in 48 128 256 512; do
     install -d %{buildroot}%{_datadir}/icons/hicolor/${sz}x${sz}/apps
     install -p -m 0644 build-icons/cat-cursor-${sz}.png %{buildroot}%{_datadir}/icons/hicolor/${sz}x${sz}/apps/cat-cursor.png
 done
+
+%post
+udevadm control --reload-rules >/dev/null 2>&1 || true
+udevadm trigger --subsystem-match=input --action=change >/dev/null 2>&1 || true
+
+%postun
+udevadm control --reload-rules >/dev/null 2>&1 || true
+udevadm trigger --subsystem-match=input --action=change >/dev/null 2>&1 || true
 
 %check
 QT_QPA_PLATFORM=offscreen PYTHONPATH=linux /usr/bin/python3 -m catcursor.app --logictest
@@ -85,8 +97,15 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/cat-cursor.desktop
 %{_datadir}/applications/cat-cursor.desktop
 %{_datadir}/metainfo/cat-cursor.metainfo.xml
 %{_datadir}/icons/hicolor/*/apps/cat-cursor.png
+%{_udevrulesdir}/72-cat-cursor-pointer.rules
 
 %changelog
+* Fri Dec 25 2026 Sean Muilenburg <InsanityGamer@users.noreply.github.com> - 1.3.0-2
+- Ship pointer-only udev rule (72-cat-cursor-pointer.rules) for out-of-the-box Wayland click, right-click, drag, and scroll reactions (excluding keyboards)
+- Add REL_WHEEL_HI_RES / free-spin wheel support and mouse hotplug rescanning
+- Add app-launch ("Loading" spinner) detection via systemd user DBus + KWin windowAdded
+- Add popup menu shrink detection via KWin popupWindow signals
+
 * Fri Dec 25 2026 Sean Muilenburg <InsanityGamer@users.noreply.github.com> - 1.3.0-1
 - Initial Fedora Linux port and RPM package for Cat Cursor 1.3.0
 - Native C99 SDF character and superhero spark renderer
