@@ -8,7 +8,22 @@ Your mouse pointer, replaced by a little cat that runs after your mouse. Or a fo
 
 **[Download for Windows](https://github.com/brocketdesign/cat-cursor/releases/latest/download/Cat-Cursor-Windows.zip)** · Windows 10 or 11, new and a little less tested
 
+**[Download for Fedora Linux (RPM)](https://github.com/Avalonwavesoftware/cat-cursor/releases/latest)** · Fedora Linux (KDE Plasma Wayland, Hyprland, and X11)
+
 [Watch the video](https://github.com/brocketdesign/cat-cursor/releases/latest/download/cat-cursor-square.mp4)
+
+## Install on Fedora Linux
+
+1. Download the `.rpm` package from [Releases](https://github.com/Avalonwavesoftware/cat-cursor/releases/latest).
+2. Install it with `dnf`:
+   ```bash
+   sudo dnf install ./cat-cursor-1.3.0-1.fc*.x86_64.rpm
+   ```
+3. Launch **Cat Cursor** from your application menu or run `cat-cursor` from a terminal.
+
+- **KDE Plasma Wayland**: Uses `layer-shell-qt` for a click-through transparent overlay and a temporary KWin script over session DBus for smooth global cursor tracking (no root privileges required). Adding your user to the `input` group (`sudo usermod -aG input "$USER"`, then re-login) additionally enables global click and scroll-wheel reactions on Wayland via pointer-only `evdev` (keyboards are never opened).
+- **X11**: Uses `libX11` / `libXfixes` for global pointer tracking, clicks, and optional cursor hiding.
+- **Build the RPM yourself**: Run `./packaging/fedora/build-rpm.sh` (needs `rpm-build`, `gcc`, `python3-pyside6`, and `desktop-file-utils`). RPMs are written to `dist/`.
 
 ## Install on a Mac
 

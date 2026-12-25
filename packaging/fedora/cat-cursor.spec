@@ -1,0 +1,94 @@
+%global debug_package %{nil}
+
+Name:           cat-cursor
+Version:        1.3.0
+Release:        1%{?dist}
+Summary:        Animated 3D character that chases your mouse pointer
+
+License:        MIT
+URL:            https://github.com/Avalonwavesoftware/cat-cursor
+Source0:        %{name}-%{version}.tar.gz
+
+BuildRequires:  gcc
+BuildRequires:  python3
+BuildRequires:  python3-pyside6
+BuildRequires:  desktop-file-utils
+
+Requires:       python3 >= 3.10
+Requires:       python3-pyside6
+Requires:       qt6-qtwayland
+Requires:       qt6-qtmultimedia
+Requires:       layer-shell-qt
+Recommends:     python3-evdev
+Recommends:     pulseaudio-utils
+Recommends:     wireplumber
+
+%description
+Cat Cursor puts a lively 3D-rigged animated character (cat, fox, bunny, bear,
+puppy, emoji/picture, or one of 6 superheroes with elemental powers) on your
+Fedora desktop to follow and react to your mouse pointer.
+
+Supports KDE Plasma Wayland (via LayerShellQt overlay + KWin pointer bridge),
+Hyprland Wayland, optional evdev pointer events, and X11, along with sound
+effects, a throwable ball of yarn, and a full Customize Studio window.
+
+%prep
+%autosetup
+
+%build
+# Compile native C99 SDF character & superhero spark shader library
+gcc %{optflags} -O3 -shared -fPIC linux/catcursor/_shader.c -lm -o linux/catcursor/_catshader.so
+
+# Generate crisp hicolor PNG icons directly from Cat Cursor's renderer
+mkdir -p build-icons
+for sz in 48 128 256 512; do
+    QT_QPA_PLATFORM=offscreen PYTHONPATH=linux /usr/bin/python3 -m catcursor.app --icon ${sz} build-icons/cat-cursor-${sz}.png
+done
+
+%install
+# Python application package & native shader library
+install -d %{buildroot}%{_datadir}/%{name}/catcursor
+install -p -m 0644 linux/catcursor/*.py %{buildroot}%{_datadir}/%{name}/catcursor/
+install -d %{buildroot}%{_libdir}/%{name}
+install -p -m 0755 linux/catcursor/_catshader.so %{buildroot}%{_libdir}/%{name}/_catshader.so
+
+# Sound assets
+install -d %{buildroot}%{_datadir}/%{name}/Sounds
+install -p -m 0644 Sounds/*.wav %{buildroot}%{_datadir}/%{name}/Sounds/
+
+# Executable launcher
+install -d %{buildroot}%{_bindir}
+install -p -m 0755 linux/cat-cursor %{buildroot}%{_bindir}/%{name}
+
+# Desktop entry & AppStream metainfo
+install -d %{buildroot}%{_datadir}/applications
+desktop-file-install --dir=%{buildroot}%{_datadir}/applications packaging/fedora/cat-cursor.desktop
+
+install -d %{buildroot}%{_datadir}/metainfo
+install -p -m 0644 packaging/fedora/cat-cursor.metainfo.xml %{buildroot}%{_datadir}/metainfo/cat-cursor.metainfo.xml
+
+# Application icons
+for sz in 48 128 256 512; do
+    install -d %{buildroot}%{_datadir}/icons/hicolor/${sz}x${sz}/apps
+    install -p -m 0644 build-icons/cat-cursor-${sz}.png %{buildroot}%{_datadir}/icons/hicolor/${sz}x${sz}/apps/cat-cursor.png
+done
+
+%check
+QT_QPA_PLATFORM=offscreen PYTHONPATH=linux /usr/bin/python3 -m catcursor.app --logictest
+desktop-file-validate %{buildroot}%{_datadir}/applications/cat-cursor.desktop
+
+%files
+%doc README.md
+%{_bindir}/%{name}
+%{_datadir}/%{name}/
+%{_libdir}/%{name}/
+%{_datadir}/applications/cat-cursor.desktop
+%{_datadir}/metainfo/cat-cursor.metainfo.xml
+%{_datadir}/icons/hicolor/*/apps/cat-cursor.png
+
+%changelog
+* Fri Dec 25 2026 Sean Muilenburg <InsanityGamer@users.noreply.github.com> - 1.3.0-1
+- Initial Fedora Linux port and RPM package for Cat Cursor 1.3.0
+- Native C99 SDF character and superhero spark renderer
+- KDE Plasma Wayland (LayerShellQt + KWin DBus bridge), evdev, and X11 support
+- Full Customize Studio, 18 built-in characters (including 6 superheroes), and sound effects

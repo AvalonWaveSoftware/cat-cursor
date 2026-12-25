@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.brocketdesign.CatCursor</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Cat Cursor</name>
+  <summary>An animated character that chases your mouse pointer</summary>
+  <description>
+    <p>
+      Cat Cursor brings a 3D-rigged animated cat — or fox, bunny, bear, puppy, custom picture/emoji,
+      or superhero with elemental powers — onto your Linux desktop to chase and react to your pointer.
+    </p>
+    <p>
+      Features include 18 built-in characters (including 6 superheroes with lightning, fire, ice,
+      earthquake, shadow, and stardust powers), interactive reactions (walking, running, sitting,
+      napping, paw taps, scrolling rolls, gentle-shake purrs, hard-shake dizzy falls, volume talks,
+      and a throwable ball of yarn), sound effects, and a full Customize Studio.
+    </p>
+  </description>
+  <launchable type="desktop-id">cat-cursor.desktop</launchable>
+  <url type="homepage">https://github.com/Avalonwavesoftware/cat-cursor</url>
+  <provides>
+    <binary>cat-cursor</binary>
+  </provides>
+  <releases>
+    <release version="1.3.0" date="2026-12-25">
+      <description>
+        <p>First native Fedora Linux release with KDE Plasma Wayland (LayerShellQt + KWin) and X11 support, all 18 characters including 6 superheroes with powers, sound effects, and Customize Studio.</p>
+      </description>
+    </release>
+  </releases>
+</component>
