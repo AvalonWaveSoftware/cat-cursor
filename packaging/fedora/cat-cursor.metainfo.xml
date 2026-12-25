@@ -18,7 +18,7 @@
     </p>
   </description>
   <launchable type="desktop-id">cat-cursor.desktop</launchable>
-  <url type="homepage">https://github.com/Avalonwavesoftware/cat-cursor</url>
+  <url type="homepage">https://github.com/AvalonWaveSoftware/cat-cursor</url>
   <provides>
     <binary>cat-cursor</binary>
   </provides>

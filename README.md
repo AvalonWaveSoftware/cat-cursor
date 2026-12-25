@@ -1,88 +1,91 @@
-# Cat Cursor
+# Cat Cursor (Fedora Linux)
 
-Your mouse pointer, replaced by a little cat that runs after your mouse. Or a fox. Or a bunny.
+Your mouse pointer, replaced by a little cat that runs after your mouse. Or a fox. Or a bunny. Or a superhero with elemental powers.
 
 ![Characters running and talking](docs/demo.gif)
 
-**[Download for Mac](https://github.com/brocketdesign/cat-cursor/releases/latest/download/Cat-Cursor.zip)** · macOS 14 or later, Apple Silicon and Intel
-
-**[Download for Windows](https://github.com/brocketdesign/cat-cursor/releases/latest/download/Cat-Cursor-Windows.zip)** · Windows 10 or 11, new and a little less tested
-
-**[Download for Fedora Linux (RPM)](https://github.com/Avalonwavesoftware/cat-cursor/releases/latest)** · Fedora Linux (KDE Plasma Wayland, Hyprland, and X11)
-
-[Watch the video](https://github.com/brocketdesign/cat-cursor/releases/latest/download/cat-cursor-square.mp4)
+**[Download for Fedora Linux (RPM)](https://github.com/AvalonWaveSoftware/cat-cursor/releases/latest)** · Fedora Linux (KDE Plasma Wayland, Hyprland, and X11)
 
 ## Install on Fedora Linux
 
-1. Download the `.rpm` package from [Releases](https://github.com/Avalonwavesoftware/cat-cursor/releases/latest).
-2. Install it with `dnf`:
+1. Download the `.x86_64.rpm` package from [Releases](https://github.com/AvalonWaveSoftware/cat-cursor/releases/latest).
+2. Install (or upgrade) with `dnf`:
    ```bash
-   sudo dnf install ./cat-cursor-1.3.0-1.fc*.x86_64.rpm
+   sudo dnf install ./cat-cursor-1.3.0-6.fc*.x86_64.rpm
    ```
 3. Launch **Cat Cursor** from your application menu or run `cat-cursor` from a terminal.
 
-- **KDE Plasma Wayland**: Uses `layer-shell-qt` for a click-through transparent overlay, a temporary KWin script over session DBus for smooth global cursor & window-launch tracking, `systemd` user DBus for app-launch loading reactions, an inherited XCursor overlay theme (`cat-cursor-dot` / `cat-cursor-blank` with a crash-safe `--guard` watchdog) to hide the normal arrow while keeping text/hand/resize cursors intact, and a pointer-only `udev` rule (`72-cat-cursor-pointer.rules`, explicitly excluding keyboards) for out-of-the-box global click, right-click, drag, and standard/hi-res scroll wheel reactions.
-- **X11**: Uses `libX11` / `libXfixes` for global pointer tracking, clicks, and optional cursor hiding.
-- **Build the RPM yourself**: Run `./packaging/fedora/build-rpm.sh` (needs `rpm-build`, `gcc`, `python3-pyside6`, and `desktop-file-utils`). RPMs are written to `dist/`.
+## How it works on Fedora Linux
 
-## Install on a Mac
-
-1. Download and open the zip, then drag **Cat Cursor** to your Applications folder.
-2. Open it. macOS blocks it the first time, because the app isn't registered with Apple (that needs a paid developer account).
-3. Go to **System Settings > Privacy & Security**, scroll down and click **Open Anyway**. You only do this once.
-
-## Install on Windows
-
-1. Download the zip, right-click it and choose **Extract All**.
-2. Open **Cat Cursor.exe**. Windows shows a blue warning, because the app isn't signed (that needs a paid certificate). Click **More info > Run anyway**.
-
-There is nothing else to install. The cat's icon sits next to the clock, and Control-Alt-Shift-C turns it on or off. To remove the app, quit it from that icon and delete the file.
+- **Multi-monitor Wayland & X11 overlay**: Uses `layer-shell-qt` (`LayerShellQt::Window` per monitor) on Wayland for a transparent, click-through overlay that follows your pointer seamlessly across all screens, plus a native C99/OpenMP SDF renderer (`_catshader.so`) for smooth 60 FPS animation.
+- **Full pointer & desktop reactions on Wayland**:
+  - Temporary KWin script over session DBus for global cursor coordinates, window-launch detection, popup menu shrink, and the global `Ctrl+Alt+Shift+C` toggle shortcut.
+  - Pointer-only `udev` rule (`72-cat-cursor-pointer.rules`, explicitly excluding keyboards) for out-of-the-box global click, right-click, drag, and standard/hi-res scroll wheel reactions.
+  - `systemd` user DBus + KWin window monitoring for the app-launch loading spinner, and PipeWire (`wpctl`) / PulseAudio (`pactl`) volume reactions.
+- **Hide the normal arrow (Wayland & X11)**:
+  - On Wayland (KDE Plasma 6, GNOME, Hyprland), generates inherited XCursor + Plasma 6 scalable SVG themes (`cat-cursor-dot` and `cat-cursor-blank`) that replace only the default arrow while preserving text I-beam, hand, and resize cursors, with a crash-safe `--guard` watchdog (and `cat-cursor --restore-cursor` recovery command).
+  - On X11, uses `libXfixes`.
+- **Step aside while you type (privacy-safe)**:
+  - Uses native Wayland `ext_idle_notifier_v1` (`get_input_idle_notification`) to detect typing activity while the mouse is still — **zero keyboard device access and zero keylogging**.
+- **Completely offline**: Never goes online and never reads your keyboard.
 
 ## Turning it off
 
-The app asks for no permissions and never goes online. On a Mac, to turn the cat off, press Control-Option-Command-C or use its menu bar icon. Quitting brings your normal arrow back.
+Press `Ctrl+Alt+Shift+C` or use the system tray icon menu (**Turn Off** / **Quit Cat Cursor**). Quitting automatically restores your normal cursor theme.
 
 ## What it does
 
 ![Every reaction](docs/reactions.png)
 
-Clicks, scrolling, purring and dizzy falls have soft sound effects, and each animal has its own voice. Turn them on or off in the app's icon menu, or set the volume in the **Cursor** tab.
+Clicks, right-clicks, drags, scrolling, opening apps, purring, and dizzy falls have soft sound effects, and each animal has its own voice. Turn them on or off in the tray menu, or adjust volume and behavior in **Customize → Cursor**.
 
-It also has a ball of yarn you can throw around the screen (in the same menu).
+It also has a ball of yarn you can throw around the screen (in the tray menu).
 
 ## 12 characters
 
 ![The built-in characters](docs/characters.png)
 
-## 6 superheroes (Mac only for now)
+## 6 superheroes
 
 ![Voltpaw, Emberfox, Frostbun, Bouldor, Duskclaw and Novahound](docs/heroes.png)
 
-Move fast or click to see their powers: lightning, fire, ice, earthquakes, shadow smoke and stars. They're at the end of the **Styles** row. You can also give a cape, a hero suit or a power to your own characters.
-
-[Watch them in action](https://www.youtube.com/shorts/15-0VEQwVsY)
+Move fast or click to see their powers: lightning, fire, ice, earthquakes, shadow smoke, and stars. They're at the end of the **Styles** row. You can also give a cape, a hero suit, or a power to your own characters.
 
 ## Make your own
 
-Change the colours, pattern, eyes, ears, tail and accessories, use any emoji or your own picture, or press **Surprise me**. The app's icons change to match.
+Change the colors, pattern, eyes, ears, tail, and accessories, use any emoji (built-in picker) or your own picture, or press **Surprise me**. The app's icons change to match.
 
 ![The customize window](docs/make-your-own.png)
 
-## Build it yourself
+## Build the RPM yourself
 
-`./build.sh` builds the app, zips it and installs it in `~/Applications`. It needs Xcode's command line tools and nothing else.
+```bash
+./packaging/fedora/build-rpm.sh
+```
 
-| File | What's in it |
+Requires `rpm-build`, `gcc`, `python3-pyside6`, and `desktop-file-utils`. Built `.x86_64.rpm` and `.src.rpm` packages are written to `dist/`.
+
+To run the automated test suite without launching the overlay:
+```bash
+QT_QPA_PLATFORM=offscreen PYTHONPATH=linux python3 -m catcursor.app --logictest
+```
+
+### Project layout
+
+| Path | What's in it |
 |---|---|
-| `Pose.swift` | The moves |
-| `Rig.swift` | The bones |
-| `Renderer.swift` | The GPU drawing |
-| `Follower.swift` | Reactions to the mouse |
-| `Style.swift` | The built-in characters |
-| `Powers.swift` | The superheroes' powers |
+| `linux/catcursor/_shader.c` | C99 + OpenMP SDF character and superhero spark renderer |
+| `linux/catcursor/_wlidle.c` | Native Wayland `ext_idle_notifier_v1` idle/typing detector |
+| `linux/catcursor/pose.py`, `rig.py` | 16 animation acts and 3D articulated rig |
+| `linux/catcursor/follower.py` | Pointer chasing, click/drag/scroll/shake/nap state machine |
+| `linux/catcursor/style.py`, `powers.py` | 18 built-in characters and 6 elemental superhero powers |
+| `linux/catcursor/overlay.py`, `platform_linux.py` | Multi-monitor Wayland/X11 overlay and Linux input/DBus bridges |
+| `linux/catcursor/cursor_hide.py` | Wayland XCursor + Plasma 6 SVG arrow hider and crash guard |
+| `linux/catcursor/studio.py` | Customize Studio UI |
+| `packaging/fedora/` | RPM spec, build script, desktop file, AppStream metainfo, pointer-only udev rule |
 
-The Windows version is in `windows/` (C#, no extra packages). `dotnet build windows` makes it on a Windows PC, and GitHub builds and tests every change.
+Your custom styles and settings are saved in `~/.config/cat-cursor/styles.json`.
 
-On a Mac, your own styles are saved in `~/Library/Application Support/Cat Cursor/styles.json`. `CATCURSOR_DIR=$(mktemp -d) "build/Cat Cursor.app/Contents/MacOS/CatCursor" --logictest` runs the checks without moving your pointer. `promo/` draws the video and pictures, and `promo/sound.py` makes every sound and the music.
+---
 
-Inspired by the "Cat cursor" concept by [bitan paul (@bitan_builds)](https://x.com/bitan_builds/status/2136065279038029899). All code and drawings here were made from scratch.
+Linux/Fedora port of [brocketdesign/cat-cursor](https://github.com/brocketdesign/cat-cursor), inspired by the "Cat cursor" concept by [bitan paul (@bitan_builds)](https://x.com/bitan_builds/status/2136065279038029899).

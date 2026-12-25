@@ -6,7 +6,7 @@ Release:        6%{?dist}
 Summary:        Animated 3D character that chases your mouse pointer
 
 License:        MIT
-URL:            https://github.com/Avalonwavesoftware/cat-cursor
+URL:            https://github.com/AvalonWaveSoftware/cat-cursor
 Source0:        %{name}-%{version}.tar.gz
 
 BuildRequires:  gcc

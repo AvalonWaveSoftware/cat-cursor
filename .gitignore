@@ -1,10 +1,5 @@
 build/
 dist/
-.DS_Store
-docs/*.mp4
 *.pyc
 __pycache__/
 linux/catcursor/_catshader.so
-windows/bin/
-windows/obj/
-windows/out/
