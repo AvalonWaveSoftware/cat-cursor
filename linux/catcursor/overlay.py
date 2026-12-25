@@ -373,9 +373,6 @@ class OverlayWindow(QObject):
         m = self.tracker.sample(vx, vy, vw, vh)
         self._last_mouse = m
 
-        if self.tracker.can_hide_cursor:
-            self.tracker.set_cursor_mode(self.model.set.hide_pointer, self.model.set.show_dot)
-
         k = self.model.set.size / 100.0
         self.follower.size = k
         self.follower.allow_sleep = self.model.set.naps

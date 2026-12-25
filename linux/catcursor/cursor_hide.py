@@ -1,12 +1,13 @@
-"""Wayland/Linux XCursor theme generator & crash-safe cursor hider.
+"""Wayland/Linux cursor theme generator (XCursor + KDE Plasma 6 scalable SVG) & crash-safe cursor hider.
 
-Replaces ONLY the default arrow cursor (default / left_ptr / arrow / top_left_arrow)
-with either a crisp dot or a transparent cursor while inheriting all other cursors
+Replaces ONLY the default arrow cursor (default / left_ptr / arrow / top_left_arrow / progress)
+with either a crisp dot or an invisible cursor while inheriting all other cursors
 (text I-beam, hand pointer, resize arrows, etc.) from the user's active theme.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import select
@@ -14,20 +15,44 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import QPointF, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, QPen
+from PySide6.QtGui import QColor, QImage, QPainter
 
 from .still import Store
 
 DOT_THEME = "cat-cursor-dot"
 BLANK_THEME = "cat-cursor-blank"
 OUR_THEMES = {DOT_THEME, BLANK_THEME}
-ARROW_NAMES = ("default", "left_ptr", "arrow", "top_left_arrow", "left_ptr_watch", "progress")
+ARROW_NAMES = (
+    "default",
+    "left_ptr",
+    "arrow",
+    "top_left_arrow",
+    "left_ptr_watch",
+    "progress",
+    "half-busy",
+)
 XCURSOR_IMAGE_TYPE = 0xFFFD0002
+
+DOT_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">\n'
+    '  <circle cx="12" cy="12" r="5.4" fill="#000000" fill-opacity="0.24"/>\n'
+    '  <circle cx="12" cy="12" r="4.6" fill="#FFFFFF"/>\n'
+    '  <circle cx="12" cy="12" r="3.1" fill="#3A3A3A"/>\n'
+    '</svg>\n'
+)
+
+# 1px virtually-transparent rect ensures KWin's SVG loader treats the cursor as valid instead of falling back
+BLANK_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">\n'
+    '  <rect x="0" y="0" width="1" height="1" fill="#000000" fill-opacity="0.004"/>\n'
+    '</svg>\n'
+)
 
 
 def build_xcursor_bytes(dot: bool, sizes: tuple[int, ...] = (24, 32, 48, 64)) -> bytes:
@@ -43,14 +68,11 @@ def build_xcursor_bytes(dot: bool, sizes: tuple[int, ...] = (24, 32, 48, 64)) ->
             c = sz * 0.5
             r_outer = 4.6 * scale
             r_inner = 3.1 * scale
-            # Subtle dark shadow halo for white backgrounds
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(0, 0, 0, 55))
             p.drawEllipse(QPointF(c, c), r_outer + 0.9 * scale, r_outer + 0.9 * scale)
-            # Crisp white ring
             p.setBrush(QColor(255, 255, 255, 250))
             p.drawEllipse(QPointF(c, c), r_outer, r_outer)
-            # Dark gray center dot
             p.setBrush(QColor(58, 58, 58, 245))
             p.drawEllipse(QPointF(c, c), r_inner, r_inner)
             p.end()
@@ -69,15 +91,15 @@ def build_xcursor_bytes(dot: bool, sizes: tuple[int, ...] = (24, 32, 48, 64)) ->
         toc_parts.append(struct.pack("<III", XCURSOR_IMAGE_TYPE, sz, offset))
         chunk_hdr = struct.pack(
             "<IIIIIIIII",
-            36,                 # chunk header bytes
-            XCURSOR_IMAGE_TYPE, # type
-            sz,                 # subtype (nominal size)
-            1,                  # version
-            sz,                 # width
-            sz,                 # height
-            xhot,               # xhot
-            yhot,               # yhot
-            0,                  # delay
+            36,
+            XCURSOR_IMAGE_TYPE,
+            sz,
+            1,
+            sz,
+            sz,
+            xhot,
+            yhot,
+            0,
         )
         chunk = chunk_hdr + raw
         chunk_parts.append(chunk)
@@ -213,7 +235,8 @@ def _apply_cursor_theme(kind: str, theme: str) -> bool:
 
 
 def install_cursor_themes(inherits: str) -> None:
-    """Install/update cat-cursor-dot and cat-cursor-blank under ~/.local/share/icons/."""
+    """Install/update cat-cursor-dot and cat-cursor-blank under ~/.local/share/icons/
+    with BOTH XCursor binaries (cursors/) and KDE Plasma 6 scalable SVGs (cursors_scalable/)."""
     base = _icons_dir()
     inh_list = [t for t in (inherits, "breeze_cursors", "Adwaita", "default") if t and t not in OUR_THEMES]
     inh = ",".join(dict.fromkeys(inh_list))
@@ -221,7 +244,11 @@ def install_cursor_themes(inherits: str) -> None:
     for theme_name, dot in ((DOT_THEME, True), (BLANK_THEME, False)):
         tdir = base / theme_name
         cdir = tdir / "cursors"
+        sdir = tdir / "cursors_scalable"
+        sdef = sdir / "default"
         cdir.mkdir(parents=True, exist_ok=True)
+        sdef.mkdir(parents=True, exist_ok=True)
+
         index_txt = (
             "[Icon Theme]\n"
             f"Name={'Cat Cursor Dot' if dot else 'Cat Cursor Blank'}\n"
@@ -230,9 +257,9 @@ def install_cursor_themes(inherits: str) -> None:
         )
         (tdir / "index.theme").write_text(index_txt, encoding="utf-8")
 
+        # 1. Multi-size XCursor binaries (XWayland, GTK, GNOME, Hyprland, X11)
         data = build_xcursor_bytes(dot=dot)
-        primary = cdir / "default"
-        primary.write_bytes(data)
+        (cdir / "default").write_bytes(data)
         for alias in ARROW_NAMES[1:]:
             link = cdir / alias
             try:
@@ -242,10 +269,34 @@ def install_cursor_themes(inherits: str) -> None:
             except OSError:
                 link.write_bytes(data)
 
+        # 2. KDE Plasma 6 native SVG scalable cursors (takes precedence over XCursor in KWin 6!)
+        (sdef / "default.svg").write_text(DOT_SVG if dot else BLANK_SVG, encoding="utf-8")
+        meta = [
+            {
+                "filename": "default.svg",
+                "hotspot_x": 12 if dot else 1,
+                "hotspot_y": 12 if dot else 1,
+                "nominal_size": 24,
+            }
+        ]
+        (sdef / "metadata.json").write_text(json.dumps(meta, indent=4) + "\n", encoding="utf-8")
+        for alias in ARROW_NAMES[1:]:
+            link = sdir / alias
+            try:
+                if link.is_symlink():
+                    link.unlink()
+                elif link.is_dir():
+                    shutil.rmtree(link)
+                elif link.exists():
+                    link.unlink()
+                os.symlink("default", link)
+            except OSError:
+                pass
+
 
 def restore_saved_cursor_theme() -> bool:
     """Restore the user's saved cursor theme (safe to call from main process or --guard)."""
-    sf = _saved_theme_file()
+    sf = _saved_theme_file(create_dir=False)
     kind = _detect_desktop_kind()
     saved: Optional[str] = None
     if sf.is_file():
@@ -265,7 +316,7 @@ def restore_saved_cursor_theme() -> bool:
         ok = _apply_cursor_theme(kind, saved)
     try:
         sf.unlink()
-    except FileNotFoundError:
+    except OSError:
         pass
     return ok
 
@@ -293,19 +344,22 @@ def run_cursor_guard(parent_pid: int) -> int:
         pass
 
     time.sleep(0.15)
-    if _saved_theme_file().is_file():
+    if _saved_theme_file(create_dir=False).is_file():
         restore_saved_cursor_theme()
     return 0
 
 
 class WaylandCursorHider:
-    """Switches the Wayland cursor theme between the user's real theme, cat-cursor-dot, and cat-cursor-blank."""
+    """Non-blocking Wayland cursor theme switcher with serialized background apply and crash guard."""
 
     def __init__(self) -> None:
         self._kind = _detect_desktop_kind()
         self._mode = "own"
         self._guard_proc: Optional[subprocess.Popen] = None
         self._themes_ready = False
+        self._lock = threading.Lock()
+        self._pending_theme: Optional[str] = None
+        self._worker: Optional[threading.Thread] = None
 
     @property
     def available(self) -> bool:
@@ -318,7 +372,7 @@ class WaylandCursorHider:
         return False
 
     def _ensure_saved_and_themes(self) -> str:
-        sf = _saved_theme_file()
+        sf = _saved_theme_file(create_dir=False)
         saved = ""
         if sf.is_file():
             try:
@@ -355,22 +409,46 @@ class WaylandCursorHider:
         except OSError:
             pass
 
+    def _schedule_apply(self, theme: str) -> None:
+        with self._lock:
+            self._pending_theme = theme
+            if self._worker is not None and self._worker.is_alive():
+                return
+            self._worker = threading.Thread(target=self._worker_loop, daemon=True, name="catcursor-theme")
+            self._worker.start()
+
+    def _worker_loop(self) -> None:
+        while True:
+            with self._lock:
+                theme = self._pending_theme
+                self._pending_theme = None
+            if theme is None:
+                return
+            if theme == "__RESTORE__":
+                restore_saved_cursor_theme()
+            else:
+                _apply_cursor_theme(self._kind, theme)
+
     def set_mode(self, hide: bool, dot: bool) -> None:
         if not self.available:
             return
         want = "own" if not hide else ("dot" if dot else "blank")
         if want == self._mode:
             return
+        # Update desired mode immediately so we NEVER retry every frame
+        self._mode = want
         if want == "own":
-            self.restore()
+            self._schedule_apply("__RESTORE__")
             return
         self._ensure_saved_and_themes()
         self._spawn_guard()
-        theme = DOT_THEME if want == "dot" else BLANK_THEME
-        if _apply_cursor_theme(self._kind, theme):
-            self._mode = want
+        self._schedule_apply(DOT_THEME if want == "dot" else BLANK_THEME)
 
     def restore(self) -> None:
-        if self._mode != "own" or _saved_theme_file().is_file():
+        with self._lock:
+            self._pending_theme = None
+        if self._worker is not None and self._worker.is_alive():
+            self._worker.join(timeout=1.5)
+        if self._mode != "own" or _saved_theme_file(create_dir=False).is_file():
             restore_saved_cursor_theme()
         self._mode = "own"

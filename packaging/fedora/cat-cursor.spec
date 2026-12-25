@@ -2,7 +2,7 @@
 
 Name:           cat-cursor
 Version:        1.3.0
-Release:        4%{?dist}
+Release:        5%{?dist}
 Summary:        Animated 3D character that chases your mouse pointer
 
 License:        MIT
@@ -100,6 +100,10 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/cat-cursor.desktop
 %{_udevrulesdir}/72-cat-cursor-pointer.rules
 
 %changelog
+* Fri Dec 25 2026 Sean Muilenburg <InsanityGamer@users.noreply.github.com> - 1.3.0-5
+- Generate KDE Plasma 6 native SVG cursors (cursors_scalable/) alongside XCursor binaries so "Hide the normal arrow" overrides Breeze's scalable arrow cleanly
+- Run cursor theme changes asynchronously off the 60fps animation loop (zero FPS drop when toggling)
+
 * Fri Dec 25 2026 Sean Muilenburg <InsanityGamer@users.noreply.github.com> - 1.3.0-4
 - Multi-monitor Wayland (LayerShellQt per-QScreen) and X11 support with continuous cross-monitor tracking
 - 4-5x faster C99 SDF shader via per-frame cone precomputation + dirty-rect overlay updates (fixes low FPS while Studio is open)

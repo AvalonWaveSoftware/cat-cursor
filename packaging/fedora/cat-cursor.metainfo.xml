@@ -23,6 +23,11 @@
     <binary>cat-cursor</binary>
   </provides>
   <releases>
+    <release version="1.3.0-5" date="2026-12-25">
+      <description>
+        <p>Fixed KDE Plasma 6 Wayland arrow hiding by generating native cursors_scalable SVG cursors alongside XCursor binaries, and moved cursor theme switching to a non-blocking background worker to eliminate any FPS impact.</p>
+      </description>
+    </release>
     <release version="1.3.0-4" date="2026-12-25">
       <description>
         <p>Added multi-monitor overlay support, 4-5x faster SDF shader with dirty-rect repaints, smooth non-jumping Studio scrollbars, "Step aside while I type", built-in Emoji picker, and global Ctrl+Alt+Shift+C toggle shortcut.</p>
