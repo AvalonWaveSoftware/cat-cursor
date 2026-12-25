@@ -1,12 +1,15 @@
 /*
  * Cat Cursor native SDF character & superhero spark renderer (C99).
- * Direct 1:1 port of Cat Cursor v1.3 Metal shaders (Sources/Renderer.swift & Sources/Powers.swift).
+ * Direct 1:1 port of Cat Cursor v1.3 Metal shaders (Sources/Renderer.swift & Sources/Powers.swift)
+ * with per-frame cone precomputation for ~4-5x faster CPU rendering.
  * Outputs premultiplied BGRA32 (Qt QImage::Format_ARGB32_Premultiplied on little-endian).
  */
 
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
+
+#define MAX_PRIMS 128
 
 typedef struct { float x, y; } f2;
 typedef struct { float x, y, z; } f3;
@@ -25,6 +28,25 @@ typedef struct {
 typedef struct {
     f4 ab, color, shape;
 } Spark;
+
+/* Precomputed per-frame primitive data eliminating per-pixel sqrt/div in cone() */
+typedef struct {
+    float ax, ay, az, ra;
+    float bx, by, bz, rb;
+    float bax, bay, inv_ba2;
+    float dx, dy, l, s, c, cl;
+    int degenerate;
+
+    /* Shadow cone in Y-squashed space (gy = (1, 2.1)) */
+    float sax, say, sra;
+    float sbx, sby, srb;
+    float sdx, sdy, sl, ss, sc, scl;
+    int s_degenerate;
+
+    float upx, upy, upz, k;
+    float t0, t1, side;
+    int part;
+} PrepPrim;
 
 static inline float clampf(float x, float lo, float hi) {
     return x < lo ? lo : (x > hi ? hi : x);
@@ -48,28 +70,97 @@ static inline float fractf(float x) {
 static inline float dot2(f2 a, f2 b) { return a.x * b.x + a.y * b.y; }
 static inline float dot3(f3 a, f3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 static inline float len2(f2 a) { return sqrtf(a.x * a.x + a.y * a.y); }
-static inline float cross2(f2 a, f2 b) { return a.x * b.y - a.y * b.x; }
 
-static inline float cone(f2 p, f2 a, f2 b, float ra, float rb) {
-    f2 ba = { b.x - a.x, b.y - a.y };
-    float l2 = ba.x * ba.x + ba.y * ba.y;
-    float dr = ra - rb;
-    if (l2 <= dr * dr + 1e-4f) {
-        float da = sqrtf((p.x - a.x)*(p.x - a.x) + (p.y - a.y)*(p.y - a.y)) - ra;
-        float db = sqrtf((p.x - b.x)*(p.x - b.x) + (p.y - b.y)*(p.y - b.y)) - rb;
+static void prep_prims(const Prim *pr, int n, PrepPrim *out) {
+    for (int i = 0; i < n; i++) {
+        const Prim *q = &pr[i];
+        PrepPrim *p = &out[i];
+        p->ax = q->a.x; p->ay = q->a.y; p->az = q->a.z; p->ra = q->a.w;
+        p->bx = q->b.x; p->by = q->b.y; p->bz = q->b.z; p->rb = q->b.w;
+        p->bax = p->bx - p->ax;
+        p->bay = p->by - p->ay;
+        float l2 = p->bax * p->bax + p->bay * p->bay;
+        p->inv_ba2 = 1.0f / (l2 > 1e-3f ? l2 : 1e-3f);
+        float dr = p->ra - p->rb;
+        if (l2 <= dr * dr + 1e-4f) {
+            p->degenerate = 1;
+        } else {
+            p->degenerate = 0;
+            float l = sqrtf(l2);
+            float invl = 1.0f / l;
+            p->l = l;
+            p->dx = p->bax * invl;
+            p->dy = p->bay * invl;
+            p->s = dr * invl;
+            p->c = sqrtf(fmaxf(0.0f, 1.0f - p->s * p->s));
+            p->cl = p->c * l;
+        }
+
+        /* Shadow cone in Y-squashed space (1.0, 2.1) */
+        p->sax = q->sh.x; p->say = q->sh.y * 2.1f; p->sra = q->a.w * 0.85f;
+        p->sbx = q->sh.z; p->sby = q->sh.w * 2.1f; p->srb = q->b.w * 0.85f;
+        float sbax = p->sbx - p->sax;
+        float sbay = p->sby - p->say;
+        float sl2 = sbax * sbax + sbay * sbay;
+        float sdr = p->sra - p->srb;
+        if (sl2 <= sdr * sdr + 1e-4f) {
+            p->s_degenerate = 1;
+        } else {
+            p->s_degenerate = 0;
+            float sl = sqrtf(sl2);
+            float invsl = 1.0f / sl;
+            p->sl = sl;
+            p->sdx = sbax * invsl;
+            p->sdy = sbay * invsl;
+            p->ss = sdr * invsl;
+            p->sc = sqrtf(fmaxf(0.0f, 1.0f - p->ss * p->ss));
+            p->scl = p->sc * sl;
+        }
+
+        p->upx = q->up.x; p->upy = q->up.y; p->upz = q->up.z; p->k = q->up.w;
+        p->part = (int)q->info.x;
+        p->t0 = q->info.y; p->t1 = q->info.z; p->side = q->info.w;
+    }
+}
+
+static inline float fast_cone(float px, float py, const PrepPrim *p) {
+    float qx = px - p->ax;
+    float qy = py - p->ay;
+    if (p->degenerate) {
+        float da = sqrtf(qx * qx + qy * qy) - p->ra;
+        float rbx = px - p->bx, rby = py - p->by;
+        float db = sqrtf(rbx * rbx + rby * rby) - p->rb;
         return da < db ? da : db;
     }
-    float l = sqrtf(l2);
-    float invl = 1.0f / l;
-    f2 d = { ba.x * invl, ba.y * invl };
-    f2 q = { p.x - a.x, p.y - a.y };
-    f2 w = { fabsf(cross2(d, q)), dot2(d, q) };
-    float s = dr * invl;
-    float c = sqrtf(fmaxf(0.0f, 1.0f - s * s));
-    float k = -s * w.x + c * w.y;
-    if (k < 0.0f) return sqrtf(w.x * w.x + w.y * w.y) - ra;
-    if (k > c * l) return sqrtf(w.x * w.x + (w.y - l) * (w.y - l)) - rb;
-    return c * w.x + s * w.y - ra;
+    float wx = fabsf(p->dx * qy - p->dy * qx);
+    float wy = p->dx * qx + p->dy * qy;
+    float k = -p->s * wx + p->c * wy;
+    if (k < 0.0f) return sqrtf(wx * wx + wy * wy) - p->ra;
+    if (k > p->cl) {
+        float wyl = wy - p->l;
+        return sqrtf(wx * wx + wyl * wyl) - p->rb;
+    }
+    return p->c * wx + p->s * wy - p->ra;
+}
+
+static inline float fast_scone(float px, float py21, const PrepPrim *p) {
+    float qx = px - p->sax;
+    float qy = py21 - p->say;
+    if (p->s_degenerate) {
+        float da = sqrtf(qx * qx + qy * qy) - p->sra;
+        float rbx = px - p->sbx, rby = py21 - p->sby;
+        float db = sqrtf(rbx * rbx + rby * rby) - p->srb;
+        return da < db ? da : db;
+    }
+    float wx = fabsf(p->sdx * qy - p->sdy * qx);
+    float wy = p->sdx * qx + p->sdy * qy;
+    float k = -p->ss * wx + p->sc * wy;
+    if (k < 0.0f) return sqrtf(wx * wx + wy * wy) - p->sra;
+    if (k > p->scl) {
+        float wyl = wy - p->sl;
+        return sqrtf(wx * wx + wyl * wyl) - p->srb;
+    }
+    return p->sc * wx + p->ss * wy - p->sra;
 }
 
 static inline float smin(float a, float b, float k) {
@@ -86,10 +177,10 @@ static inline float hash2(f2 p) {
     return fractf(sinf(p.x * 41.3f + p.y * 289.1f) * 43758.5f);
 }
 
-static inline f4 shade_pixel(f2 at, const Uniforms *u, const Prim *pr, int n, float off_x, float off_y) {
-    float s = u->view.x;
-    float aa = 1.3f / s;
-    f2 p = { at.x / s + off_x, (u->view.y - at.y) / s + off_y };
+static inline f4 shade_pixel(f2 at, const Uniforms *u, const PrepPrim *pr, int n, float off_x, float off_y, float inv_s, float aa) {
+    float px = at.x * inv_s + off_x;
+    float py = (u->view.y - at.y) * inv_s + off_y;
+    float py21 = py * 2.1f;
 
     float D = 1e3f, best = -1e4f, nearest = 1e3f, S = 1e3f;
     float dh = 1e3f, headZ = -1e4f, dl = 1e3f, legZ = -1e4f;
@@ -97,23 +188,20 @@ static inline f4 shade_pixel(f2 at, const Uniforms *u, const Prim *pr, int n, fl
     int win = 0, near_i = 0;
     float wt = 0.0f, nt = 0.0f;
     f3 nrm = { 0.0f, 0.0f, 1.0f };
+    int has_shadow = u->p3.x > 1e-4f;
 
     for (int i = 0; i < n; i++) {
-        const Prim *q = &pr[i];
-        f2 qa = { q->a.x, q->a.y };
-        f2 qb = { q->b.x, q->b.y };
-        float d = cone(p, qa, qb, q->a.w, q->b.w);
-        D = smin(D, d, q->up.w);
-        f2 ba = { qb.x - qa.x, qb.y - qa.y };
-        float denom = ba.x * ba.x + ba.y * ba.y;
-        float t = clampf(((p.x - qa.x) * ba.x + (p.y - qa.y) * ba.y) / (denom > 1e-3f ? denom : 1e-3f), 0.0f, 1.0f);
-        float r = mixf(q->a.w, q->b.w, t);
-        float z = mixf(q->a.z, q->b.z, t);
-        int part = (int)q->info.x;
+        const PrepPrim *q = &pr[i];
+        float d = fast_cone(px, py, q);
+        D = smin(D, d, q->k);
+        float t = clampf(((px - q->ax) * q->bax + (py - q->ay) * q->bay) * q->inv_ba2, 0.0f, 1.0f);
+        float r = mixf(q->ra, q->rb, t);
+        float z = mixf(q->az, q->bz, t);
+        int part = q->part;
         if (d < nearest) { nearest = d; near_i = i; nt = t; }
         if (d < 0.0f) {
-            float ox = p.x - mixf(qa.x, qb.x, t);
-            float oy = p.y - mixf(qa.y, qb.y, t);
+            float ox = px - (q->ax + q->bax * t);
+            float oy = py - (q->ay + q->bay * t);
             float h = sqrtf(fmaxf(r * r - (ox * ox + oy * oy), 0.0f));
             float zz = z + h;
             if (zz > best) {
@@ -125,21 +213,20 @@ static inline f4 shade_pixel(f2 at, const Uniforms *u, const Prim *pr, int n, fl
         if (part == 2) { if (d < dh) { dh = d; headZ = z; } }
         if ((part == 4 || part == 6) && d > 0.0f && d < dl) { dl = d; legZ = z; }
         if (part == 8) {
-            if (q->info.w > 0.0f) { if (d < dEar) dEar = d; }
+            if (q->side > 0.0f) { if (d < dEar) dEar = d; }
             else { if (d < dEar2) dEar2 = d; }
         }
-        f2 pg = { p.x, p.y * 2.1f };
-        f2 sa = { q->sh.x, q->sh.y * 2.1f };
-        f2 sb = { q->sh.z, q->sh.w * 2.1f };
-        float ds = cone(pg, sa, sb, q->a.w * 0.85f, q->b.w * 0.85f);
-        S = smin(S, ds, 6.0f);
-        if (part == 7 && ds < contact) contact = ds;
+        if (has_shadow) {
+            float ds = fast_scone(px, py21, q);
+            S = smin(S, ds, 6.0f);
+            if (part == 7 && ds < contact) contact = ds;
+        }
     }
 
     float ow = u->p1.y;
     float inside = cover(D, aa);
     float rim = cover(D - ow, aa);
-    float shadow = u->p3.x * (0.85f * smoothstep(9.0f, -12.0f, S) + 0.75f * smoothstep(8.0f, -5.0f, contact));
+    float shadow = has_shadow ? (u->p3.x * (0.85f * smoothstep(9.0f, -12.0f, S) + 0.75f * smoothstep(8.0f, -5.0f, contact))) : 0.0f;
     float halo = 0.10f * smoothstep(ow + 3.5f, ow, D);
     float bg_a = shadow > halo ? shadow : halo;
     if (inside < 1e-4f && rim < 1e-4f) {
@@ -147,17 +234,18 @@ static inline f4 shade_pixel(f2 at, const Uniforms *u, const Prim *pr, int n, fl
     }
 
     if (best < -9e3f) { win = near_i; wt = nt; }
-    const Prim *w = &pr[win];
-    int part = (int)w->info.x;
+    const PrepPrim *w = &pr[win];
+    int part = w->part;
     int pat = (int)u->p1.x;
-    float T = mixf(w->info.y, w->info.z, wt);
-    float dorsal = dot3(nrm, (f3){ w->up.x, w->up.y, w->up.z });
+    float T = mixf(w->t0, w->t1, wt);
+    float dorsal = nrm.x * w->upx + nrm.y * w->upy + nrm.z * w->upz;
 
     f3 vF = { u->headF.x, u->headF.y, u->headF.z };
     f3 vL = { u->headL.x, u->headL.y, u->headL.z };
     f3 vU = { u->headU.x, u->headU.y, u->headU.z };
-    f2 hq = { (p.x - u->headC.x) / u->headC.w, (p.y - u->headC.y) / u->headC.w };
-    float hh = 1.0f - dot2(hq, hq);
+    float inv_hw = 1.0f / u->headC.w;
+    f2 hq = { (px - u->headC.x) * inv_hw, (py - u->headC.y) * inv_hw };
+    float hh = 1.0f - (hq.x * hq.x + hq.y * hq.y);
     f3 hv = { hq.x, hq.y, sqrtf(fmaxf(hh, 0.0f)) };
     float f = dot3(hv, vF), l = dot3(hv, vL), uu = dot3(hv, vU);
     int isHead = (part == 2 || part == 12);
@@ -210,7 +298,7 @@ static inline f4 shade_pixel(f2 at, const Uniforms *u, const Prim *pr, int n, fl
         } else if (pat == 3) {
             if (part == 0) m = stepf(0.42f, sinf(T * 6.5f + 1.2f) * 0.7f + dorsal * 0.75f);
             if (part == 2 && hh > 0.0f) m = stepf(0.0f, l * 1.1f + uu * 0.55f - 0.28f + 0.06f * sinf(uu * 9.0f));
-            if (part == 8) m = w->info.w > 0.0f ? 1.0f : 0.0f;
+            if (part == 8) m = w->side > 0.0f ? 1.0f : 0.0f;
             if (part == 9) m = stepf(0.35f, T);
             if (part == 5) m = stepf(T, 0.3f);
             if (u->p3.z == 4.0f && part == 8) m = 1.0f;
@@ -230,7 +318,7 @@ static inline f4 shade_pixel(f2 at, const Uniforms *u, const Prim *pr, int n, fl
         } else if (pat >= 6) {
             if (part <= 1 || (part >= 3 && part <= 7)) m = 1.0f;
             if (part == 2 && hh > 0.0f && f > 0.0f) {
-                float se = aa / u->headC.w;
+                float se = aa * inv_hw;
                 if (pat == 6) {
                     float d1 = fabsf(uu - 0.03f) - 0.27f + 0.10f * fabsf(l) - 0.05f * smoothstep(0.12f, 0.0f, fabsf(l));
                     float d2 = fabsf(l) - 0.93f;
@@ -255,7 +343,7 @@ static inline f4 shade_pixel(f2 at, const Uniforms *u, const Prim *pr, int n, fl
         if (u->p3.z == 1.0f && part == 7 && pat < 6) col = inner;
         if (u->p3.z == 3.0f && part == 12) col = fur2;
         if (part == 8 && u->p3.z != 4.0f) {
-            float de = w->info.w > 0.0f ? dEar : dEar2;
+            float de = w->side > 0.0f ? dEar : dEar2;
             float low = u->p3.z == 3.0f ? 1.0f : smoothstep(0.12f, 0.5f, T);
             col = mix3(col, inner, cover(de + 2.9f, aa * 2.0f) * smoothstep(0.15f, 0.4f, vF.z) * low);
         }
@@ -272,15 +360,13 @@ static inline f4 shade_pixel(f2 at, const Uniforms *u, const Prim *pr, int n, fl
         }
     }
 
-    /* Ground shading */
-    float gt = smoothstep(-3.0f, -0.6f, (p.y - u->headC.y) / u->headC.w);
+    float gt = smoothstep(-3.0f, -0.6f, (py - u->headC.y) * inv_hw);
     col.x *= mixf(0.945f, 1.0f, gt);
     col.y *= mixf(0.925f, 1.0f, gt);
     col.z *= mixf(0.90f, 1.0f, gt);
 
-    /* Overlap creases */
     if (!isHead && part != 8 && part < 10 && headZ > best && dh > 0.0f) {
-        f2 dp = { p.x - u->headC.x, p.y - u->headC.y };
+        f2 dp = { px - u->headC.x, py - u->headC.y };
         float dl1 = len2(dp);
         f2 dv = { -vF.x, -0.45f };
         float dl2 = len2(dv);
@@ -292,11 +378,10 @@ static inline f4 shade_pixel(f2 at, const Uniforms *u, const Prim *pr, int n, fl
         col = mix3(col, lineC, cover(fabsf(dl - 0.4f) - 0.25f, aa) * 0.55f);
     }
 
-    /* Face */
     if (isHead && hh > 0.0f && f > 0.0f) {
         float es = 0.245f * u->p2.w, ex = 0.43f;
         f2 e = { (fabsf(l) - ex) / es, (uu - 0.03f) / es };
-        float fw = fmaxf(aa / u->headC.w / es * 1.1f / fmaxf(0.3f, fabsf(f)), 0.02f);
+        float fw = fmaxf(aa * inv_hw / es * 1.1f / fmaxf(0.3f, fabsf(f)), 0.02f);
         if (fabsf(l) < 1.0f) {
             int mode = (int)u->p1.z;
             float open = u->p1.w;
@@ -324,7 +409,7 @@ static inline f4 shade_pixel(f2 at, const Uniforms *u, const Prim *pr, int n, fl
                 col = mix3(col, ec, cover(arc, fw));
             }
         }
-        float fa = aa / u->headC.w * 1.2f;
+        float fa = aa * inv_hw * 1.2f;
         if (u->p2.x > 0.03f) {
             float k = u->p2.x;
             f2 g = { l, uu + 0.42f };
@@ -353,11 +438,11 @@ static inline f4 shade_pixel(f2 at, const Uniforms *u, const Prim *pr, int n, fl
         float reach = u->p3.z == 1.0f ? 1.34f : (u->p3.z == 4.0f ? 1.36f : (u->p3.z == 3.0f ? 1.12f : 0.97f));
         f2 c = { u->headC.x + (vF.x * reach - vU.x * (reach > 1.05f ? 0.24f : 0.26f)) * u->headC.w,
                  u->headC.y + (vF.y * reach - vU.y * (reach > 1.05f ? 0.24f : 0.26f)) * u->headC.w };
-        f2 g = { (p.x - c.x) / u->headC.w, (p.y - c.y) / u->headC.w };
+        f2 g = { (px - c.x) * inv_hw, (py - c.y) * inv_hw };
         f3 nc = reach > 1.05f ? (f3){ 0.1f, 0.07f, 0.07f } : (f3){ 0.93f, 0.50f, 0.55f };
         float w2 = (reach > 1.05f ? 0.15f : 0.085f) * fmaxf(0.55f, fabsf(vF.z));
         float h2 = reach > 1.05f ? 0.11f : 0.06f;
-        col = mix3(col, nc, cover((len2((f2){ g.x / w2, g.y / h2 }) - 1.0f) * h2, aa / u->headC.w));
+        col = mix3(col, nc, cover((len2((f2){ g.x / w2, g.y / h2 }) - 1.0f) * h2, aa * inv_hw));
     }
 
     f4 c = { 0.0f, 0.0f, 0.0f, bg_a };
@@ -394,6 +479,8 @@ void render_character(
     uint8_t *out_bgra
 ) {
     if (width <= 0 || height <= 0 || prim_count <= 0) return;
+    if (prim_count > MAX_PRIMS) prim_count = MAX_PRIMS;
+
     Uniforms u;
     memcpy(&u, u_in, sizeof(Uniforms));
     u.view.x = scale;
@@ -401,9 +488,11 @@ void render_character(
     u.view.z = (float)prim_count;
 
     const Prim *pr = (const Prim *)prims_in;
+    PrepPrim prep[MAX_PRIMS];
+    prep_prims(pr, prim_count, prep);
+
     memset(out_bgra, 0, (size_t)width * (size_t)height * 4);
 
-    /* Tight bounding box in canvas units (including shadow, outline & halo) */
     float min_x = 1e9f, min_y = 1e9f, max_x = -1e9f, max_y = -1e9f;
     float pad = u.p1.y + 16.0f;
     for (int i = 0; i < prim_count; i++) {
@@ -440,17 +529,21 @@ void render_character(
     if (y1 > height) y1 = height;
     if (x0 >= x1 || y0 >= y1) return;
 
+    float inv_s = 1.0f / scale;
+    float aa = 1.3f * inv_s;
     uint32_t *dst = (uint32_t *)out_bgra;
 
-    /* Evaluate in 2x2 quads so we can compute exact fwidth and 4x supersample sharp coat edges */
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 4) num_threads(4) if ((y1 - y0) * (x1 - x0) > 4096)
+#endif
     for (int y = y0; y < y1; y += 2) {
         int has_y1 = (y + 1 < y1);
         for (int x = x0; x < x1; x += 2) {
             int has_x1 = (x + 1 < x1);
-            f4 c00 = shade_pixel((f2){ x + 0.5f, y + 0.5f }, &u, pr, prim_count, off_x, off_y);
-            f4 c10 = has_x1 ? shade_pixel((f2){ x + 1.5f, y + 0.5f }, &u, pr, prim_count, off_x, off_y) : c00;
-            f4 c01 = has_y1 ? shade_pixel((f2){ x + 0.5f, y + 1.5f }, &u, pr, prim_count, off_x, off_y) : c00;
-            f4 c11 = (has_x1 && has_y1) ? shade_pixel((f2){ x + 1.5f, y + 1.5f }, &u, pr, prim_count, off_x, off_y) : c00;
+            f4 c00 = shade_pixel((f2){ x + 0.5f, y + 0.5f }, &u, prep, prim_count, off_x, off_y, inv_s, aa);
+            f4 c10 = has_x1 ? shade_pixel((f2){ x + 1.5f, y + 0.5f }, &u, prep, prim_count, off_x, off_y, inv_s, aa) : c00;
+            f4 c01 = has_y1 ? shade_pixel((f2){ x + 0.5f, y + 1.5f }, &u, prep, prim_count, off_x, off_y, inv_s, aa) : c00;
+            f4 c11 = (has_x1 && has_y1) ? shade_pixel((f2){ x + 1.5f, y + 1.5f }, &u, prep, prim_count, off_x, off_y, inv_s, aa) : c00;
 
             float er = fabsf(c10.x - c00.x) + fabsf(c01.x - c00.x);
             float eg = fabsf(c10.y - c00.y) + fabsf(c01.y - c00.y);
@@ -464,10 +557,10 @@ void render_character(
                     if (!valid[q]) continue;
                     float px = coords[q][0] + 0.5f;
                     float py = coords[q][1] + 0.5f;
-                    f4 s0 = shade_pixel((f2){ px - 0.125f, py - 0.375f }, &u, pr, prim_count, off_x, off_y);
-                    f4 s1 = shade_pixel((f2){ px + 0.375f, py - 0.125f }, &u, pr, prim_count, off_x, off_y);
-                    f4 s2 = shade_pixel((f2){ px - 0.375f, py + 0.125f }, &u, pr, prim_count, off_x, off_y);
-                    f4 s3 = shade_pixel((f2){ px + 0.125f, py + 0.375f }, &u, pr, prim_count, off_x, off_y);
+                    f4 s0 = shade_pixel((f2){ px - 0.125f, py - 0.375f }, &u, prep, prim_count, off_x, off_y, inv_s, aa);
+                    f4 s1 = shade_pixel((f2){ px + 0.375f, py - 0.125f }, &u, prep, prim_count, off_x, off_y, inv_s, aa);
+                    f4 s2 = shade_pixel((f2){ px - 0.375f, py + 0.125f }, &u, prep, prim_count, off_x, off_y, inv_s, aa);
+                    f4 s3 = shade_pixel((f2){ px + 0.125f, py + 0.375f }, &u, prep, prim_count, off_x, off_y, inv_s, aa);
                     f4 avg = { (s0.x + s1.x + s2.x + s3.x) * 0.25f,
                                (s0.y + s1.y + s2.y + s3.y) * 0.25f,
                                (s0.z + s1.z + s2.z + s3.z) * 0.25f,

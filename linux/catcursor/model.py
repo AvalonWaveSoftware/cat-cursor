@@ -73,7 +73,9 @@ def _atomic_write_json(path: Path, data) -> None:
 
 
 class Model(QObject):
-    changed = Signal()          # active style or style list changed
+    changed = Signal()          # active style or style list changed (any edit)
+    promoted = Signal()         # built-in style was copied into a new custom style
+    structure_changed = Signal() # style selected, added, removed, or layout-affecting field changed
     toggled = Signal(bool)      # cursor enabled/disabled
     settings_changed = Signal() # cursor settings changed
 
@@ -125,27 +127,31 @@ class Model(QObject):
     def all_styles(self) -> list[Style]:
         return list(BUILTINS) + list(self.custom)
 
-    def _touch(self) -> None:
+    def _touch(self, structural: bool = True) -> None:
         self._current = self._find()
         self.save_soon()
         self.changed.emit()
+        if structural:
+            self.structure_changed.emit()
 
     def select(self, style_id: str) -> None:
         self.set.selected = style_id
-        self._touch()
+        self._touch(structural=True)
 
-    def edit(self, fn: Callable[[Style], None]) -> None:
+    def edit(self, fn: Callable[[Style], None], structural: bool = False) -> None:
         old = self._current
         s = old.copy()
         fn(s)
         if s.cache_key == old.cache_key:
             return
+        promoted = False
         if s.is_builtin:
             s.id = str(uuid.uuid4()).upper()
             if s.name == old.name:
                 s.name = f"My {old.name}"
             self.custom.append(s)
             self.set.selected = s.id
+            promoted = True
         else:
             for i, item in enumerate(self.custom):
                 if item.id == s.id:
@@ -153,7 +159,16 @@ class Model(QObject):
                     break
             else:
                 return
-        self._touch()
+        # Check whether visibility-affecting fields changed
+        vis_changed = (
+            s.animal is not old.animal
+            or s.pattern is not old.pattern
+            or s.accessory is not old.accessory
+            or s.power is not old.power
+        )
+        self._touch(structural=(structural or vis_changed))
+        if promoted and not (structural or vis_changed):
+            self.promoted.emit()
 
     def add(self, s: Style) -> None:
         self.custom.append(s)
@@ -169,7 +184,7 @@ class Model(QObject):
         self.custom = [x for x in self.custom if x.id != s.id]
         if self.set.selected == s.id:
             self.set.selected = "midnight"
-        self._touch()
+        self._touch(structural=True)
 
     def use_picture(self, file_path: str) -> None:
         src = Path(file_path)

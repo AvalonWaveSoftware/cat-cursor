@@ -154,6 +154,7 @@ class CatCursorApp:
                 backend_label=self.overlay.tracker.backend_name,
                 can_hide_cursor=self.overlay.tracker.can_hide_cursor,
                 initial_tab=1 if self._cursor_tab else 0,
+                backend_provider=lambda: self.overlay.tracker.backend_name,
             )
             self.studio.destroyed.connect(self._on_studio_closed)
             self.studio.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)

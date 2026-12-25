@@ -1,4 +1,4 @@
-"""Transparent click-through full-screen overlay drawing the cat, hero powers, cursor dot, and yarn."""
+"""Multi-monitor transparent click-through overlay drawing the cat, hero powers, cursor dot, and yarn."""
 
 from __future__ import annotations
 
@@ -7,8 +7,8 @@ import random
 import time
 from typing import Optional
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPainterPath, QPen, QRegion
+from PySide6.QtCore import QObject, QPointF, QRect, QRectF, Qt, QTimer
+from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPainterPath, QPen, QRegion, QScreen
 from PySide6.QtWidgets import QWidget
 
 from .effects import draw_effects, qcolor_hex
@@ -25,7 +25,7 @@ from .style import Animal, Power
 
 
 class YarnBall:
-    """A ball of yarn living in overlay coordinates (Y-up)."""
+    """A ball of yarn living in virtual-desktop coordinates (Y-up)."""
 
     def __init__(self) -> None:
         self.present: bool = False
@@ -53,7 +53,7 @@ class YarnBall:
         self.vx = 0.0
         self.vy = 0.0
 
-    def step(self, dt: float, p: V2, held: bool, screen_w: float, screen_h: float) -> None:
+    def step(self, dt: float, p: V2, held: bool, bounds_x0: float, bounds_y0: float, bounds_w: float, bounds_h: float) -> None:
         if not self.present:
             return
         lp = self._last_p if self._last_p is not None else p
@@ -82,24 +82,24 @@ class YarnBall:
             self.vy = 0.0
 
         r = self.r
-        if self.x < r:
-            self.x = r
+        min_x, max_x = bounds_x0 + r, bounds_x0 + bounds_w - r
+        min_y, max_y = bounds_y0 + r, bounds_y0 + bounds_h - r
+        if self.x < min_x:
+            self.x = min_x
             self.vx = abs(self.vx) * 0.7
-        elif self.x > screen_w - r:
-            self.x = screen_w - r
+        elif self.x > max_x:
+            self.x = max_x
             self.vx = -abs(self.vx) * 0.7
-        if self.y < r:
-            self.y = r
+        if self.y < min_y:
+            self.y = min_y
             self.vy = abs(self.vy) * 0.7
-        elif self.y > screen_h - r:
-            self.y = screen_h - r
+        elif self.y > max_y:
+            self.y = max_y
             self.vy = -abs(self.vy) * 0.7
 
-    def draw(self, painter: QPainter, screen_h: float) -> None:
+    def draw(self, painter: QPainter, cx: float, cy: float) -> None:
         if not self.present:
             return
-        cx = self.x
-        cy = screen_h - self.y
         r = 16.0
         gold = qcolor_hex("E5B437")
         dark = qcolor_hex("B98A1E")
@@ -108,12 +108,10 @@ class YarnBall:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.translate(cx - 32.0, cy - 32.0)
 
-        # Shadow
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(0, 0, 0, 36))
         painter.drawEllipse(QRectF(20.0, 42.0, 34.0, 11.0))
 
-        # Trailing yarn thread
         tail = QPainterPath(QPointF(38.0, 46.0))
         tail.cubicTo(QPointF(48.0, 56.0), QPointF(52.0, 42.0), QPointF(61.0, 49.0))
         painter.setPen(QPen(QColor(255, 255, 255), 4.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
@@ -128,7 +126,6 @@ class YarnBall:
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPath(tail)
 
-        # Yarn sphere + wrapped threads
         painter.translate(32.0, 32.0)
         painter.rotate(math.degrees(-self.spin))
         clip = QPainterPath()
@@ -149,24 +146,21 @@ class YarnBall:
         painter.restore()
 
 
-class OverlayWindow(QWidget):
-    """Full-screen transparent click-through overlay hosting the animated character."""
+class OverlaySurface(QWidget):
+    """One per-monitor transparent click-through overlay surface using dirty-rect repaints."""
 
-    def __init__(self, model: Model) -> None:
+    def __init__(self, screen: QScreen) -> None:
         super().__init__(None)
-        self.model = model
-        self.follower = Follower()
-        self.powers = Powers()
-        self.yarn = YarnBall()
-        self.tracker = PointerTracker()
-
-        self._running = False
-        self._last_t = 0.0
-        self._last_mouse = MouseSample()
+        self.target_screen = screen
         self._char_img: Optional[QImage] = None
         self._char_rect = QRectF()
         self._spark_img: Optional[QImage] = None
-        self._layer_shell_ok = False
+        self._spark_rect = QRectF()
+        self._yarn: Optional[YarnBall] = None
+        self._yarn_pos: Optional[QPointF] = None
+        self._dot_pos: Optional[QPointF] = None
+        self._opacity: float = 1.0
+        self._prev_dirty = QRect()
 
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -181,41 +175,171 @@ class OverlayWindow(QWidget):
         )
         self.setWindowTitle("Cat Cursor Overlay")
 
+        g = screen.geometry()
+        self.setGeometry(g)
+        self.winId()
+        if is_wayland():
+            LayerShellHelper.configure_overlay(self.windowHandle(), screen)
+            self.setMask(QRegion())
+
+    def sync_geometry(self) -> QRect:
+        g = self.target_screen.geometry()
+        if self.geometry() != g:
+            self.setGeometry(g)
+        return g
+
+    def present(
+        self,
+        char_img: Optional[QImage],
+        char_rect: QRectF,
+        spark_img: Optional[QImage],
+        spark_rect: QRectF,
+        yarn: Optional[YarnBall],
+        yarn_pos: Optional[QPointF],
+        dot_pos: Optional[QPointF],
+        opacity: float,
+    ) -> None:
+        self._char_img = char_img
+        self._char_rect = char_rect
+        self._spark_img = spark_img
+        self._spark_rect = spark_rect
+        self._yarn = yarn
+        self._yarn_pos = yarn_pos
+        self._dot_pos = dot_pos
+        self._opacity = opacity
+
+        bounds = QRect(0, 0, self.width(), self.height())
+        cur = QRect()
+        if char_img is not None and not char_rect.isEmpty():
+            r = char_rect.toAlignedRect().adjusted(-4, -4, 4, 4)
+            if r.intersects(bounds):
+                cur = cur.united(r)
+        if spark_img is not None and not spark_rect.isEmpty():
+            r = spark_rect.toAlignedRect().adjusted(-4, -4, 4, 4)
+            if r.intersects(bounds):
+                cur = cur.united(r)
+        if yarn is not None and yarn.present and yarn_pos is not None:
+            r = QRect(int(yarn_pos.x()) - 40, int(yarn_pos.y()) - 40, 80, 80)
+            if r.intersects(bounds):
+                cur = cur.united(r)
+        if dot_pos is not None:
+            r = QRect(int(dot_pos.x()) - 12, int(dot_pos.y()) - 12, 24, 24)
+            if r.intersects(bounds):
+                cur = cur.united(r)
+
+        dirty = cur.united(self._prev_dirty).intersected(bounds)
+        self._prev_dirty = cur.intersected(bounds)
+        if not dirty.isEmpty():
+            self.update(dirty)
+
+    def paintEvent(self, event) -> None:
+        if self._opacity <= 0.005:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.setOpacity(self._opacity)
+
+        if self._spark_img is not None and not self._spark_rect.isEmpty():
+            painter.drawImage(self._spark_rect, self._spark_img)
+
+        if self._yarn is not None and self._yarn.present and self._yarn_pos is not None:
+            self._yarn.draw(painter, self._yarn_pos.x(), self._yarn_pos.y())
+
+        if self._char_img is not None and not self._char_rect.isEmpty():
+            painter.drawImage(self._char_rect.topLeft(), self._char_img)
+
+        if self._dot_pos is not None:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setPen(QPen(QColor(255, 255, 255), 1.5))
+            painter.setBrush(QColor(64, 64, 64, 240))
+            painter.drawEllipse(self._dot_pos, 4.5, 4.5)
+
+        painter.end()
+
+
+class OverlayWindow(QObject):
+    """Multi-monitor overlay controller managing one OverlaySurface per QScreen."""
+
+    def __init__(self, model: Model) -> None:
+        super().__init__(None)
+        self.model = model
+        self.follower = Follower()
+        self.powers = Powers()
+        self.yarn = YarnBall()
+        self.tracker = PointerTracker(on_toggle=lambda: self.model.toggle(not self.model.set.enabled))
+
+        self._running = False
+        self._last_t = 0.0
+        self._last_mouse = MouseSample()
+        self._surfaces: dict[QScreen, OverlaySurface] = {}
+        self._typing_hidden = False
+        self._fade = 1.0
+
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._timer.timeout.connect(self._tick)
+
+        self.model.settings_changed.connect(self._wake_soon)
+        self.model.changed.connect(self._wake_soon)
+
+        gui = QGuiApplication.instance()
+        if gui is not None:
+            gui.screenAdded.connect(self._on_screen_added)
+            gui.screenRemoved.connect(self._on_screen_removed)
 
     @property
     def running(self) -> bool:
         return self._running
 
-    def _screen_geom(self) -> tuple[float, float, float, float]:
-        scr = QGuiApplication.primaryScreen()
-        if scr is None:
+    def _wake_soon(self) -> None:
+        if self._running:
+            if self._timer.interval() > 16:
+                self._timer.setInterval(16)
+            if self.tracker.can_hide_cursor:
+                self.tracker.set_cursor_mode(self.model.set.hide_pointer, self.model.set.show_dot)
+
+    def _virtual_bounds(self) -> tuple[float, float, float, float]:
+        screens = QGuiApplication.screens()
+        if not screens:
             return (0.0, 0.0, 1920.0, 1080.0)
-        g = scr.geometry()
-        return (float(g.x()), float(g.y()), float(g.width()), float(g.height()))
+        r = QRect()
+        for sc in screens:
+            r = r.united(sc.geometry())
+        return (float(r.x()), float(r.y()), float(r.width()), float(r.height()))
+
+    def _on_screen_added(self, screen: QScreen) -> None:
+        if self._running and screen not in self._surfaces:
+            surf = OverlaySurface(screen)
+            surf.show()
+            self._surfaces[screen] = surf
+
+    def _on_screen_removed(self, screen: QScreen) -> None:
+        surf = self._surfaces.pop(screen, None)
+        if surf is not None:
+            surf.hide()
+            surf.deleteLater()
 
     def start(self) -> None:
         if self._running:
             return
         self._running = True
-        sx, sy, sw, sh = self._screen_geom()
-        self.setGeometry(int(sx), int(sy), int(sw), int(sh))
+        vx, vy, vw, vh = self._virtual_bounds()
 
-        # Attach per-window LayerShell surface on Wayland before first show
-        self.winId()
-        if is_wayland():
-            self._layer_shell_ok = LayerShellHelper.configure_overlay(self.windowHandle())
-            # Empty input mask guarantees Wayland compositors pass all clicks through
-            self.setMask(QRegion())
+        for sc in QGuiApplication.screens():
+            if sc not in self._surfaces:
+                surf = OverlaySurface(sc)
+                surf.show()
+                self._surfaces[sc] = surf
 
-        self.tracker.start(sh)
-        m = self.tracker.sample(sx, sy, sw, sh)
+        self.tracker.start(vh)
+        if self.tracker.can_hide_cursor:
+            self.tracker.set_cursor_mode(self.model.set.hide_pointer, self.model.set.show_dot)
+
+        m = self.tracker.sample(vx, vy, vw, vh)
         self.follower.jump(V2(m.p.x + 60.0, m.p.y + 30.0))
         self._last_t = time.monotonic()
-
-        self.show()
+        self._typing_hidden = False
+        self._fade = 1.0
         self._timer.start(16)
 
     def stop(self) -> None:
@@ -226,13 +350,17 @@ class OverlayWindow(QWidget):
         self.tracker.stop()
         self.powers.clear()
         self.yarn.remove()
-        self.hide()
+        for surf in list(self._surfaces.values()):
+            surf.hide()
+            surf.deleteLater()
+        self._surfaces.clear()
 
     def toggle_yarn(self) -> None:
         if self.yarn.present:
             self.yarn.remove()
         else:
             self.yarn.toss(self._last_mouse.p)
+            self._wake_soon()
 
     def _tick(self) -> None:
         if not self._running:
@@ -241,11 +369,8 @@ class OverlayWindow(QWidget):
         dt = max(0.001, min(0.05, now - self._last_t))
         self._last_t = now
 
-        sx, sy, sw, sh = self._screen_geom()
-        if self.width() != int(sw) or self.height() != int(sh):
-            self.setGeometry(int(sx), int(sy), int(sw), int(sh))
-
-        m = self.tracker.sample(sx, sy, sw, sh)
+        vx, vy, vw, vh = self._virtual_bounds()
+        m = self.tracker.sample(vx, vy, vw, vh)
         self._last_mouse = m
 
         if self.tracker.can_hide_cursor:
@@ -259,11 +384,23 @@ class OverlayWindow(QWidget):
         if self.follower.cue is not None:
             self.model.sound(self.follower.cue)
 
+        # Step aside while typing (privacy-safe idle reset detection)
+        if self.model.set.hide_typing:
+            if self.follower.idle < 0.05:
+                self._typing_hidden = False
+            elif self.tracker.poll_typing_pulse(self.follower.idle):
+                self._typing_hidden = True
+        else:
+            self._typing_hidden = False
+        target_fade = 0.0 if self._typing_hidden else 1.0
+        self._fade += (target_fade - self._fade) * (1.0 - math.exp(-10.0 * dt))
+        alpha = self._fade * self.model.set.opacity
+
         s = self.model.current
         a = self.follower.anim
         q = k * self.follower.shrink
 
-        # Step superhero powers
+        # Step superhero powers in virtual-desktop Y-up space
         paw_world = V2(
             self.follower.pos.x + math.cos(a.heading) * 33.0 * q,
             self.follower.pos.y + math.sin(a.heading) * 33.0 * 0.42 * q,
@@ -272,88 +409,103 @@ class OverlayWindow(QWidget):
             dt,
             Power.NONE if s.animal is Animal.PICTURE else s.power,
             s, self.follower.pos, q, a.act, self.follower.cue, paw_world,
+            quiet=(alpha < 0.5),
         )
 
-        # Render character buffer at HiDPI-crisp resolution
-        dpr = max(1.0, self.devicePixelRatioF())
-        cw = max(8, int(round(CANVAS_W * q * dpr)))
-        ch = max(8, int(round(CANVAS_H * q * dpr)))
-        if s.animal is Animal.PICTURE:
-            img = QImage(cw, ch, QImage.Format.Format_ARGB32_Premultiplied)
-            img.fill(Qt.GlobalColor.transparent)
-            p = QPainter(img)
-            Sticker.draw_live(p, a, s, q * dpr, h_px=float(ch))
-            p.end()
-        else:
-            rf = build_rig(
-                a.pose, s,
-                heading=a.heading + a.spin,
-                eyes=a.eyes,
-                spinner=frac(a.time) if a.act is Act.LOADING else -1.0,
-                time=a.time,
-                wind=a.wind,
-            )
-            img = Renderer.shared().render_character(rf, cw, ch, q * dpr)
-            p = QPainter(img)
-            draw_effects(p, a, rf, s, q * dpr, canvas_h_px=float(ch), bones=False)
-            p.end()
-        img.setDevicePixelRatio(dpr)
-        self._char_img = img
+        # Step yarn in virtual-desktop Y-up space (0..vw, 0..vh)
+        self.yarn.step(dt, m.p, m.left, 0.0, 0.0, vw, vh)
 
+        # Render character ONCE per frame (shared across all monitors it overlaps!)
+        # Use 1.25x oversampling on HiDPI (capped at 1.5x) for crispness + high FPS
+        char_img: Optional[QImage] = None
         disp_w = CANVAS_W * q
         disp_h = CANVAS_H * q
-        ox = self.follower.pos.x - ORIGIN_X * q
-        oy_up = self.follower.pos.y - ORIGIN_Y * q
-        oy_down = sh - oy_up - disp_h
-        self._char_rect = QRectF(ox, oy_down, disp_w, disp_h)
+        # Global top-left of character canvas in Qt virtual desktop coords (Y-down):
+        # Virtual local Y-up y_up maps to Qt global Y-down: gy = vy + (vh - y_up)
+        cat_gx = vx + (self.follower.pos.x - ORIGIN_X * q)
+        cat_gy = vy + (vh - (self.follower.pos.y - ORIGIN_Y * q)) - disp_h
 
-        # Render superhero power sparks if active
-        if not self.powers.empty:
-            sparks = self.powers.sparks(s, q)
-            # Render at half scale for smooth 60fps glow on full screen
-            sp_scale = 0.5
-            sp_w = max(1, int(round(sw * sp_scale)))
-            sp_h = max(1, int(round(sh * sp_scale)))
-            self._spark_img = Renderer.shared().render_sparks(sparks, 0.0, 0.0, sw, sh, sp_w, sp_h)
-        else:
-            self._spark_img = None
+        if alpha > 0.01:
+            dpr = 1.0
+            for sc in self._surfaces:
+                dpr = max(dpr, min(1.5, sc.devicePixelRatio()))
+            cw = max(8, int(round(disp_w * dpr)))
+            ch = max(8, int(round(disp_h * dpr)))
+            if s.animal is Animal.PICTURE:
+                char_img = QImage(cw, ch, QImage.Format.Format_ARGB32_Premultiplied)
+                char_img.fill(Qt.GlobalColor.transparent)
+                p = QPainter(char_img)
+                Sticker.draw_live(p, a, s, q * dpr, h_px=float(ch))
+                p.end()
+            else:
+                rf = build_rig(
+                    a.pose, s,
+                    heading=a.heading + a.spin,
+                    eyes=a.eyes,
+                    spinner=frac(a.time) if a.act is Act.LOADING else -1.0,
+                    time=a.time,
+                    wind=a.wind,
+                )
+                char_img = Renderer.shared().render_character(rf, cw, ch, q * dpr)
+                p = QPainter(char_img)
+                draw_effects(p, a, rf, s, q * dpr, canvas_h_px=float(ch), bones=False)
+                p.end()
+            char_img.setDevicePixelRatio(dpr)
 
-        self.yarn.step(dt, m.p, m.left, sw, sh)
-        self.update()
+        # Render sparks only inside the tight bounding box around active sparks
+        sparks = [] if self.powers.empty else self.powers.sparks(s, q)
+        spark_img: Optional[QImage] = None
+        spark_gx = spark_gy = spark_gw = spark_gh = 0.0
+        if sparks and alpha > 0.01:
+            min_sx, min_sy, max_sx, max_sy = 1e9, 1e9, -1e9, -1e9
+            for i in range(0, len(sparks), 12):
+                ax, ay, bx, by = sparks[i], sparks[i + 1], sparks[i + 2], sparks[i + 3]
+                r = max(sparks[i + 8], sparks[i + 9]) * 4.0 + 12.0
+                min_sx = min(min_sx, ax - r, bx - r)
+                max_sx = max(max_sx, ax + r, bx + r)
+                min_sy = min(min_sy, ay - r, by - r)
+                max_sy = max(max_sy, ay + r, by + r)
+            min_sx = max(0.0, min_sx)
+            min_sy = max(0.0, min_sy)
+            max_sx = min(vw, max_sx)
+            max_sy = min(vh, max_sy)
+            bw = max_sx - min_sx
+            bh = max_sy - min_sy
+            if bw > 2.0 and bh > 2.0:
+                sp_scale = 0.6
+                sw_px = max(2, int(round(bw * sp_scale)))
+                sh_px = max(2, int(round(bh * sp_scale)))
+                spark_img = Renderer.shared().render_sparks(sparks, min_sx, min_sy, bw, bh, sw_px, sh_px)
+                spark_gx = vx + min_sx
+                spark_gy = vy + (vh - max_sy)
+                spark_gw = bw
+                spark_gh = bh
 
-        # Adaptive frame pacing to keep idle CPU low
+        # Global yarn & software dot coordinates (Y-down)
+        yarn_gx = vx + self.yarn.x
+        yarn_gy = vy + (vh - self.yarn.y)
+        show_sw_dot = self.model.set.show_dot and self.tracker.uses_software_dot and self.model.set.hide_pointer and not self._typing_hidden
+        dot_gx = vx + m.p.x
+        dot_gy = vy + (vh - m.p.y)
+
+        # Present onto every monitor surface (dirty-rect only, zero work on idle monitors!)
+        for surf in list(self._surfaces.values()):
+            sg = surf.sync_geometry()
+            sx, sy = float(sg.x()), float(sg.y())
+            local_char_rect = QRectF(cat_gx - sx, cat_gy - sy, disp_w, disp_h)
+            local_spark_rect = QRectF(spark_gx - sx, spark_gy - sy, spark_gw, spark_gh) if spark_img is not None else QRectF()
+            local_yarn = QPointF(yarn_gx - sx, yarn_gy - sy) if self.yarn.present else None
+            local_dot = QPointF(dot_gx - sx, dot_gy - sy) if show_sw_dot else None
+            surf.present(char_img, local_char_rect, spark_img, local_spark_rect, self.yarn, local_yarn, local_dot, alpha)
+
+        # Adaptive frame pacing
         quiet = (
             self.follower.idle > 1.5
             and math.hypot(self.follower.pos.x - was_x, self.follower.pos.y - was_y) < 0.05
             and not self.yarn.moving
             and self.powers.empty
+            and abs(self._fade - target_fade) < 0.01
         )
         want_ms = 66 if (a.act is Act.SLEEP and self.follower.idle > 45.0) else (33 if quiet else 16)
         if self._timer.interval() != want_ms:
             self._timer.setInterval(want_ms)
-
-    def paintEvent(self, event) -> None:
-        if not self._running:
-            return
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        painter.setOpacity(self.model.set.opacity)
-
-        if self._spark_img is not None:
-            painter.drawImage(QRectF(0.0, 0.0, float(self.width()), float(self.height())), self._spark_img)
-
-        if self.yarn.present:
-            self.yarn.draw(painter, float(self.height()))
-
-        if self._char_img is not None:
-            painter.drawImage(self._char_rect.topLeft(), self._char_img)
-
-        if self.model.set.show_dot and self.tracker.uses_software_dot and self.model.set.hide_pointer:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            dx = self._last_mouse.p.x
-            dy = float(self.height()) - self._last_mouse.p.y
-            painter.setPen(QPen(QColor(255, 255, 255), 1.5))
-            painter.setBrush(QColor(64, 64, 64, 240))
-            painter.drawEllipse(QPointF(dx, dy), 4.5, 4.5)
-
-        painter.end()

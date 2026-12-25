@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import QObject, SLOT, QTimer, Slot
-from PySide6.QtGui import QCursor, QGuiApplication, QWindow
+from PySide6.QtGui import QCursor, QGuiApplication, QScreen, QWindow
 
 from .cursor_hide import WaylandCursorHider
 from .follower import MouseSample
@@ -80,13 +80,19 @@ class LayerShellHelper:
             lib._ZN12LayerShellQt6Window17setActivateOnShowEb.argtypes = [ctypes.c_void_p, ctypes.c_bool]
             lib._ZN12LayerShellQt6Window17setActivateOnShowEb.restype = None
 
+            lib._ZN12LayerShellQt6Window9setScreenEP7QScreen.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            lib._ZN12LayerShellQt6Window9setScreenEP7QScreen.restype = None
+
+            lib._ZN12LayerShellQt6Window22setScreenConfigurationENS0_19ScreenConfigurationE.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib._ZN12LayerShellQt6Window22setScreenConfigurationENS0_19ScreenConfigurationE.restype = None
+
             cls._lib = lib
         except Exception:
             cls._lib = None
         return cls._lib
 
     @classmethod
-    def configure_overlay(cls, qwin: Optional[QWindow]) -> bool:
+    def configure_overlay(cls, qwin: Optional[QWindow], screen: Optional[QScreen] = None) -> bool:
         if qwin is None or not is_wayland():
             return False
         lib = cls._load()
@@ -94,12 +100,19 @@ class LayerShellHelper:
             return False
         try:
             import shiboken6
+            if screen is not None:
+                qwin.setScreen(screen)
             ptr = shiboken6.getCppPointer(qwin)[0]
             if not ptr:
                 return False
             ls_win = lib._ZN12LayerShellQt6Window3getEP7QWindow(ctypes.c_void_p(ptr))
             if not ls_win:
                 return False
+            if screen is not None:
+                scr_ptr = shiboken6.getCppPointer(screen)[0]
+                if scr_ptr:
+                    lib._ZN12LayerShellQt6Window22setScreenConfigurationENS0_19ScreenConfigurationE(ctypes.c_void_p(ls_win), 0)
+                    lib._ZN12LayerShellQt6Window9setScreenEP7QScreen(ctypes.c_void_p(ls_win), ctypes.c_void_p(scr_ptr))
             lib._ZN12LayerShellQt6Window8setLayerENS0_5LayerE(ctypes.c_void_p(ls_win), cls.LAYER_OVERLAY)
             lib._ZN12LayerShellQt6Window10setAnchorsE6QFlagsINS0_6AnchorEE(ctypes.c_void_p(ls_win), cls.ANCHOR_ALL)
             lib._ZN12LayerShellQt6Window16setExclusiveZoneEi(ctypes.c_void_p(ls_win), -1)
@@ -111,13 +124,14 @@ class LayerShellHelper:
 
 
 class _KWinCursorReceiver(QObject):
-    """DBus endpoint receiving cursor coords, app window launches, and popup menu state from KWin."""
+    """DBus endpoint receiving cursor coords, app window launches, popup state, and global toggle from KWin."""
 
-    def __init__(self, on_pos, on_window_added, on_menu, parent: Optional[QObject] = None) -> None:
+    def __init__(self, on_pos, on_window_added, on_menu, on_toggle=None, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
         self._on_pos = on_pos
         self._on_window_added = on_window_added
         self._on_menu = on_menu
+        self._on_toggle = on_toggle
 
     @Slot(int, int)
     def SetPos(self, x: int, y: int) -> None:
@@ -131,18 +145,24 @@ class _KWinCursorReceiver(QObject):
     def SetMenuOpen(self, open_: bool) -> None:
         self._on_menu(bool(open_))
 
+    @Slot()
+    def Toggle(self) -> None:
+        if self._on_toggle is not None:
+            self._on_toggle()
+
 
 class _KWinWaylandBridge:
-    """Loads a temporary KWin JS script over Session DBus for global cursorPos, window launches, and popup menus."""
+    """Loads a temporary KWin JS script over Session DBus for global cursorPos, window launches, popup menus, and hotkey."""
 
     SERVICE = "org.catcursor.App"
     PATH = "/Cursor"
     SCRIPT_NAME = "catcursor_pointer_bridge"
 
-    def __init__(self, on_pos, on_window_added, on_menu) -> None:
+    def __init__(self, on_pos, on_window_added, on_menu, on_toggle=None) -> None:
         self._on_pos = on_pos
         self._on_window_added = on_window_added
         self._on_menu = on_menu
+        self._on_toggle = on_toggle
         self._receiver: Optional[_KWinCursorReceiver] = None
         self._script_file: Optional[Path] = None
         self._active: bool = False
@@ -162,7 +182,7 @@ class _KWinWaylandBridge:
                 return False
 
             bus.registerService(self.SERVICE)
-            self._receiver = _KWinCursorReceiver(self._on_pos, self._on_window_added, self._on_menu)
+            self._receiver = _KWinCursorReceiver(self._on_pos, self._on_window_added, self._on_menu, self._on_toggle)
             bus.registerObject(
                 self.PATH,
                 self._receiver,
@@ -202,6 +222,11 @@ class _KWinWaylandBridge:
                 "    } else if (!w.skipTaskbar && !w.specialWindow && w.caption !== 'Cat Cursor Overlay' && w.caption !== 'Cat Cursor') {\n"
                 f'      callDBus("{self.SERVICE}", "{self.PATH}", "", "WindowAdded");\n'
                 "    }\n"
+                "  });\n"
+                "}\n"
+                "if (typeof registerShortcut === 'function') {\n"
+                '  registerShortcut("CatCursorToggle", "Toggle Cat Cursor", "Ctrl+Alt+Shift+C", function() {\n'
+                f'    callDBus("{self.SERVICE}", "{self.PATH}", "", "Toggle");\n'
                 "  });\n"
                 "}\n"
                 "sendPos();\n"
@@ -710,15 +735,61 @@ class VolumeMonitor:
             self._thread = None
 
 
+class _IdleTypingMonitor:
+    """Detects non-mouse input activity (typing) via session idle-time resets. Never reads any keycodes."""
+
+    def __init__(self) -> None:
+        self._last_idle_ms: Optional[int] = None
+        self._last_poll: float = 0.0
+        self._iface = None
+        self._checked = False
+
+    def _get_idle_ms(self) -> Optional[int]:
+        try:
+            if not self._checked:
+                self._checked = True
+                from PySide6.QtDBus import QDBusConnection, QDBusInterface
+                bus = QDBusConnection.sessionBus()
+                if bus.isConnected():
+                    iface = QDBusInterface("org.freedesktop.ScreenSaver", "/ScreenSaver", "org.freedesktop.ScreenSaver", bus)
+                    if iface.isValid():
+                        self._iface = iface
+            if self._iface is not None:
+                reply = self._iface.call("GetSessionIdleTime")
+                args = reply.arguments()
+                if args and isinstance(args[0], int):
+                    return int(args[0])
+        except Exception:
+            self._iface = None
+        return None
+
+    def poll_typing_pulse(self, mouse_idle_sec: float) -> bool:
+        now = time.monotonic()
+        if now - self._last_poll < 0.2:
+            return False
+        self._last_poll = now
+        idle_ms = self._get_idle_ms()
+        if idle_ms is None:
+            return False
+        prev = self._last_idle_ms
+        self._last_idle_ms = idle_ms
+        # Session idle dropped/stayed very low while mouse has been stationary >0.35s => user is typing
+        if mouse_idle_sec > 0.35:
+            if idle_ms < 260 and (prev is None or idle_ms <= prev):
+                return True
+        return False
+
+
 class PointerTracker:
     """Unified Fedora Linux pointer/click/drag/scroll/app-launch/volume tracker."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_toggle=None) -> None:
         self._x11 = _X11Backend()
-        self._kwin = _KWinWaylandBridge(self._on_kwin_pos, self._on_window_added, self._on_menu_open)
+        self._kwin = _KWinWaylandBridge(self._on_kwin_pos, self._on_window_added, self._on_menu_open, on_toggle=on_toggle)
         self._evdev = _EvdevMouseListener()
         self._launches = _AppLaunchMonitor(self._on_app_launch)
         self._vol = VolumeMonitor()
+        self._typing = _IdleTypingMonitor()
         self._wl_cursor = WaylandCursorHider()
         self._hyprctl = shutil.which("hyprctl") if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") else None
         self._pos_x: float = 400.0
@@ -727,6 +798,9 @@ class PointerTracker:
         self._screen_h: float = 1080.0
         self._busy_until: float = 0.0
         self._menu_open: bool = False
+
+    def poll_typing_pulse(self, mouse_idle_sec: float) -> bool:
+        return self._typing.poll_typing_pulse(mouse_idle_sec)
 
     @property
     def backend_name(self) -> str:

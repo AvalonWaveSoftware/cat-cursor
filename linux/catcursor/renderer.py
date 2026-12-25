@@ -37,7 +37,7 @@ def _find_or_build_lib() -> ctypes.CDLL:
     if not target.is_file() or target.stat().st_mtime < src.stat().st_mtime:
         tmp = target.with_suffix(".so.tmp")
         subprocess.run(
-            ["gcc", "-O3", "-shared", "-fPIC", str(src), "-lm", "-o", str(tmp)],
+            ["gcc", "-O3", "-fopenmp", "-shared", "-fPIC", str(src), "-lm", "-o", str(tmp)],
             check=True,
         )
         os.replace(tmp, target)

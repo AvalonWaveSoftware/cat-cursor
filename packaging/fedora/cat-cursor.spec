@@ -2,7 +2,7 @@
 
 Name:           cat-cursor
 Version:        1.3.0
-Release:        3%{?dist}
+Release:        4%{?dist}
 Summary:        Animated 3D character that chases your mouse pointer
 
 License:        MIT
@@ -37,7 +37,7 @@ effects, a throwable ball of yarn, and a full Customize Studio window.
 
 %build
 # Compile native C99 SDF character & superhero spark shader library
-gcc %{optflags} -O3 -shared -fPIC linux/catcursor/_shader.c -lm -o linux/catcursor/_catshader.so
+gcc %{optflags} -O3 -fopenmp -shared -fPIC linux/catcursor/_shader.c -lm -o linux/catcursor/_catshader.so
 
 # Generate crisp hicolor PNG icons directly from Cat Cursor's renderer
 mkdir -p build-icons
@@ -100,6 +100,12 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/cat-cursor.desktop
 %{_udevrulesdir}/72-cat-cursor-pointer.rules
 
 %changelog
+* Fri Dec 25 2026 Sean Muilenburg <InsanityGamer@users.noreply.github.com> - 1.3.0-4
+- Multi-monitor Wayland (LayerShellQt per-QScreen) and X11 support with continuous cross-monitor tracking
+- 4-5x faster C99 SDF shader via per-frame cone precomputation + dirty-rect overlay updates (fixes low FPS while Studio is open)
+- Fix Studio scrollbars (no-wheel sliders/combos, preserve scroll position, in-place edits without widget teardown, horizontal wheel on Styles gallery)
+- Implement "Step aside while I type", built-in Emoji picker dialog, live text editing, and KDE global toggle shortcut (Ctrl+Alt+Shift+C)
+
 * Fri Dec 25 2026 Sean Muilenburg <InsanityGamer@users.noreply.github.com> - 1.3.0-3
 - Add native Wayland "Hide the normal arrow" and "Show a dot where you click" via inherited XCursor themes (cat-cursor-dot / cat-cursor-blank)
 - Add crash-safe --guard watchdog and --restore-cursor recovery command

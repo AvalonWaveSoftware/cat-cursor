@@ -1,4 +1,4 @@
-"""Customize Studio window — live 3D preview, all 16 reactions, full style & cursor editor, gallery."""
+"""Customize Studio window — live 3D preview, all 16 reactions, smooth non-jumping style & cursor editor, gallery."""
 
 from __future__ import annotations
 
@@ -6,19 +6,19 @@ import math
 import time
 from typing import Callable, Optional
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QColorDialog,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
-    QLayout,
     QLineEdit,
     QMainWindow,
     QMessageBox,
@@ -56,6 +56,13 @@ GOLD = "#E5B437"
 PAGE = "#E8E8E8"
 CARD = "#F5F5F3"
 
+EMOJI_CHOICES = [
+    "🐸", "🐱", "🦊", "🐰", "🐻", "🐶", "🐼", "🐨",
+    "🐯", "🦁", "🐮", "🐷", "🐙", "🦋", "🐝", "🦄",
+    "🦖", "🦕", "🐧", "🦉", "👻", "🤖", "👾", "🚀",
+    "⭐", "🔥", "⚡", "❄️", "🍕", "🍩", "🌮", "🎮",
+]
+
 STUDIO_QSS = f"""
 QMainWindow, QWidget#StudioRoot {{
     background-color: {PAGE};
@@ -66,6 +73,51 @@ QMainWindow, QWidget#StudioRoot {{
 QFrame#PanelCard {{
     background-color: {CARD};
     border-radius: 14px;
+}}
+QScrollArea {{
+    border: none;
+    background-color: transparent;
+}}
+QScrollArea > QWidget > QWidget {{
+    background-color: transparent;
+}}
+QScrollBar:vertical {{
+    background: transparent;
+    width: 8px;
+    margin: 6px 2px 6px 0px;
+}}
+QScrollBar::handle:vertical {{
+    background: #C4C4BE;
+    min-height: 28px;
+    border-radius: 4px;
+}}
+QScrollBar::handle:vertical:hover {{
+    background: #A4A49E;
+}}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+    height: 0px;
+}}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+    background: transparent;
+}}
+QScrollBar:horizontal {{
+    background: transparent;
+    height: 8px;
+    margin: 0px 4px 2px 4px;
+}}
+QScrollBar::handle:horizontal {{
+    background: #C4C4BE;
+    min-width: 28px;
+    border-radius: 4px;
+}}
+QScrollBar::handle:horizontal:hover {{
+    background: #A4A49E;
+}}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
+    width: 0px;
+}}
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
+    background: transparent;
 }}
 QPushButton.pill {{
     background-color: {CARD};
@@ -120,9 +172,11 @@ QLineEdit, QComboBox {{
     border-radius: 6px;
     padding: 4px 7px;
 }}
-QScrollArea {{
-    border: none;
-    background: transparent;
+QComboBox QAbstractItemView {{
+    background-color: #FFFFFF;
+    color: #111111;
+    selection-background-color: {GOLD};
+    selection-color: #111111;
 }}
 QSlider::groove:horizontal {{
     height: 4px;
@@ -144,6 +198,61 @@ QSlider::sub-page:horizontal {{
 """
 
 
+class NoWheelSlider(QSlider):
+    """Slider that lets mouse-wheel events scroll the parent QScrollArea instead of mutating values."""
+
+    def __init__(self, orientation: Qt.Orientation, parent: Optional[QWidget] = None) -> None:
+        super().__init__(orientation, parent)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+
+    def wheelEvent(self, event) -> None:
+        event.ignore()
+
+
+class NoWheelComboBox(QComboBox):
+    """ComboBox that lets mouse-wheel events scroll the parent QScrollArea instead of changing selections."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+
+    def wheelEvent(self, event) -> None:
+        event.ignore()
+
+
+class HorizontalWheelScrollArea(QScrollArea):
+    """Horizontal scroll area that maps vertical mouse-wheel scrolling to smooth horizontal scrolling."""
+
+    def wheelEvent(self, event) -> None:
+        delta = event.angleDelta().y()
+        if delta != 0:
+            hbar = self.horizontalScrollBar()
+            hbar.setValue(hbar.value() - delta)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+
+class EmojiPickerDialog(QDialog):
+    def __init__(self, on_pick: Callable[[str], None], parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Pick an Emoji")
+        self.setModal(True)
+        self.setStyleSheet(f"background-color: {CARD}; color: #181818;")
+        grid = QGridLayout(self)
+        grid.setSpacing(6)
+        grid.setContentsMargins(12, 12, 12, 12)
+        for i, em in enumerate(EMOJI_CHOICES):
+            b = QPushButton(em)
+            b.setFixedSize(42, 42)
+            b.setStyleSheet(
+                "QPushButton { font-size: 22px; background: #FFFFFF; border: 1px solid #D8D8D4; border-radius: 8px; }"
+                f"QPushButton:hover {{ background: {GOLD}; }}"
+            )
+            b.clicked.connect(lambda checked=False, e=em: (on_pick(e), self.accept()))
+            grid.addWidget(b, i // 8, i % 8)
+
+
 class StageWidget(QWidget):
     """Interactive 3D character preview stage with drag-to-rotate and live superhero powers."""
 
@@ -163,14 +272,16 @@ class StageWidget(QWidget):
         self.setFixedHeight(326)
         self.setCursor(Qt.CursorShape.OpenHandCursor)
 
+        # 30 FPS preview keeps Studio silky smooth without starving the 60 FPS live desktop overlay
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
-        self._timer.start(16)
+        self._timer.start(33)
 
     def play(self, a: Act) -> None:
         self.act = a
         self._cue = a
         self.anim.play(a, restart=True)
+        self.update()
 
     def mousePressEvent(self, e) -> None:
         if e.button() == Qt.MouseButton.LeftButton:
@@ -182,6 +293,7 @@ class StageWidget(QWidget):
             dx = e.position().x() - self._drag_x
             self._drag_x = e.position().x()
             self.anim.heading = wrap_angle(self.anim.heading + dx * 0.014)
+            self.update()
 
     def mouseReleaseEvent(self, e) -> None:
         self._drag_x = None
@@ -221,30 +333,30 @@ class StageWidget(QWidget):
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
         w, h = float(self.width()), float(self.height())
-        # Ground plinth oval
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(0, 0, 0, 14))
         p.drawEllipse(QRectF(w * 0.5 - 150.0, h * 0.5 + 11.0, 300.0, 126.0))
 
-        # Character frame centered at (w/2, h/2 - 20)
         stage_w, stage_h = 436.0, 400.0
         ox = (w - stage_w) * 0.5
         oy = (h - stage_h) * 0.5 - 20.0
+        dest = QRectF(ox, oy, stage_w, stage_h)
         s = self.model.current
-        k = stage_w / CANVAS_W
+
+        # Render internal preview at 280x256 and smoothly upscale to 436x400 (~2.4x faster!)
+        rw, rh = 280, 256
+        rk = rw / CANVAS_W
 
         if not self.powers.empty:
-            sp = self.powers.sparks(s, k)
-            sp_img = Renderer.shared().render_sparks(sp, 0.0, 0.0, stage_w, stage_h, int(stage_w), int(stage_h))
-            p.drawImage(QPointF(ox, oy), sp_img)
+            sp = self.powers.sparks(s, stage_w / CANVAS_W)
+            sp_img = Renderer.shared().render_sparks(sp, 0.0, 0.0, stage_w, stage_h, rw, rh)
+            p.drawImage(dest, sp_img)
 
-        # Render at 1x logical pixels (436x400) for crisp 60fps preview
-        iw, ih = int(stage_w), int(stage_h)
         if s.animal is Animal.PICTURE:
-            img = QImage(iw, ih, QImage.Format.Format_ARGB32_Premultiplied)
+            img = QImage(rw, rh, QImage.Format.Format_ARGB32_Premultiplied)
             img.fill(Qt.GlobalColor.transparent)
             ip = QPainter(img)
-            Sticker.draw_live(ip, self.anim, s, k, h_px=float(ih))
+            Sticker.draw_live(ip, self.anim, s, rk, h_px=float(rh))
             ip.end()
         else:
             rf = build_rig(
@@ -255,12 +367,12 @@ class StageWidget(QWidget):
                 time=self.anim.time,
                 wind=self.anim.wind,
             )
-            img = Renderer.shared().render_character(rf, iw, ih, k)
+            img = Renderer.shared().render_character(rf, rw, rh, rk)
             ip = QPainter(img)
-            draw_effects(ip, self.anim, rf, s, k, canvas_h_px=float(ih), bones=self.bones)
+            draw_effects(ip, self.anim, rf, s, rk, canvas_h_px=float(rh), bones=self.bones)
             ip.end()
 
-        p.drawImage(QPointF(ox, oy), img)
+        p.drawImage(dest, img)
         p.end()
 
 
@@ -271,6 +383,7 @@ class ColorSwatchButton(QPushButton):
         self._on_pick = on_pick
         self.setFixedSize(44, 22)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.clicked.connect(self._pick)
         self.set_hex(hex_col)
 
@@ -289,12 +402,25 @@ class ColorSwatchButton(QPushButton):
 
 
 class StudioWindow(QMainWindow):
-    def __init__(self, model: Model, backend_label: str = "Linux", can_hide_cursor: bool = False, initial_tab: int = 0) -> None:
+    def __init__(
+        self,
+        model: Model,
+        backend_label: str = "Linux",
+        can_hide_cursor: bool = False,
+        initial_tab: int = 0,
+        backend_provider: Optional[Callable[[], str]] = None,
+    ) -> None:
         super().__init__()
         self.model = model
         self._backend_label = backend_label
+        self._backend_provider = backend_provider
         self._can_hide_cursor = can_hide_cursor
-        self._rebuilding = False
+        self._gallery_cards: dict[str, tuple[QPushButton, QLabel, QLabel]] = {}
+        self._last_style_ids: list[str] = []
+
+        self._thumb_timer = QTimer(self)
+        self._thumb_timer.setSingleShot(True)
+        self._thumb_timer.timeout.connect(self._refresh_active_thumbnail)
 
         self.setWindowTitle("Cat Cursor")
         self.resize(940, 730)
@@ -325,7 +451,7 @@ class StudioWindow(QMainWindow):
         hdr.addWidget(self._power_btn)
         main_v.addLayout(hdr)
 
-        # Center split: Stage + Actions on left, Style/Cursor editor on right
+        # Center split
         mid = QHBoxLayout()
         mid.setSpacing(18)
 
@@ -346,7 +472,6 @@ class StudioWindow(QMainWindow):
         stage_bar.addWidget(self._bones_btn)
         left.addLayout(stage_bar)
 
-        # Reaction buttons grid (4 columns x 4 rows)
         acts_grid = QGridLayout()
         acts_grid.setSpacing(6)
         self._act_buttons: dict[Act, QPushButton] = {}
@@ -362,7 +487,7 @@ class StudioWindow(QMainWindow):
         left.addStretch(1)
         mid.addLayout(left, 1)
 
-        # Right panel (310px)
+        # Right panel (316px)
         right = QVBoxLayout()
         right.setSpacing(10)
 
@@ -383,20 +508,20 @@ class StudioWindow(QMainWindow):
 
         card = QFrame()
         card.setObjectName("PanelCard")
-        card.setFixedWidth(310)
+        card.setFixedWidth(316)
         card_v = QVBoxLayout(card)
-        card_v.setContentsMargins(0, 0, 0, 0)
+        card_v.setContentsMargins(2, 4, 2, 4)
 
         self._stack = QStackedWidget()
         self._style_scroll = QScrollArea()
         self._style_scroll.setWidgetResizable(True)
-        self._style_container = QWidget()
-        self._style_scroll.setWidget(self._style_container)
+        self._style_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._style_scroll.setWidget(QWidget())
 
         self._cursor_scroll = QScrollArea()
         self._cursor_scroll.setWidgetResizable(True)
-        self._cursor_container = QWidget()
-        self._cursor_scroll.setWidget(self._cursor_container)
+        self._cursor_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._cursor_scroll.setWidget(QWidget())
 
         self._stack.addWidget(self._style_scroll)
         self._stack.addWidget(self._cursor_scroll)
@@ -404,7 +529,7 @@ class StudioWindow(QMainWindow):
         right.addWidget(card, 1)
 
         self._tab_style.clicked.connect(lambda: self._stack.setCurrentIndex(0))
-        self._tab_cursor.clicked.connect(lambda: self._stack.setCurrentIndex(1))
+        self._tab_cursor.clicked.connect(self._open_cursor_tab)
         if initial_tab == 1:
             self._tab_cursor.setChecked(True)
             self._stack.setCurrentIndex(1)
@@ -438,7 +563,7 @@ class StudioWindow(QMainWindow):
         gal_hdr.addWidget(btn_surprise)
         main_v.addLayout(gal_hdr)
 
-        self._gal_scroll = QScrollArea()
+        self._gal_scroll = HorizontalWheelScrollArea()
         self._gal_scroll.setWidgetResizable(True)
         self._gal_scroll.setFixedHeight(124)
         self._gal_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -450,15 +575,23 @@ class StudioWindow(QMainWindow):
         main_v.addWidget(self._gal_scroll)
 
         self._build_cursor_tab()
-        self.model.changed.connect(self._refresh_all)
+        self.model.changed.connect(self._on_style_value_changed)
+        self.model.promoted.connect(self._on_style_promoted)
+        self.model.structure_changed.connect(self._on_style_structure_changed)
         self.model.settings_changed.connect(self._sync_header_and_cursor)
-        self._refresh_all()
+        self._on_style_structure_changed()
+
+    def _open_cursor_tab(self) -> None:
+        self._stack.setCurrentIndex(1)
+        if self._backend_provider is not None and hasattr(self, "_lbl_backend"):
+            self._lbl_backend.setText(f"Linux session: {self._backend_provider()}")
 
     def _on_power_toggle(self) -> None:
         self.model.toggle(self._power_btn.isChecked())
 
     def _toggle_bones(self) -> None:
         self.stage.bones = self._bones_btn.isChecked()
+        self.stage.update()
 
     def _play_act(self, a: Act) -> None:
         for act, btn in self._act_buttons.items():
@@ -492,13 +625,45 @@ class StudioWindow(QMainWindow):
             self._chk_sounds.setChecked(self.model.set.sounds)
             self._chk_sounds.blockSignals(False)
             self._sld_vol.setEnabled(self.model.set.sounds)
+        if hasattr(self, "_chk_hide"):
+            self._chk_hide.blockSignals(True)
+            self._chk_hide.setChecked(self.model.set.hide_pointer)
+            self._chk_hide.blockSignals(False)
+            self._chk_dot.setEnabled(self._can_hide_cursor and self.model.set.hide_pointer)
 
-    def _refresh_all(self) -> None:
+    def _on_style_value_changed(self) -> None:
+        """Lightweight live update for slider drags, color picks, and text typing — NEVER destroys scrollbars."""
+        self.stage.update()
+        self._thumb_timer.start(180)
+
+    def _on_style_promoted(self) -> None:
+        """Built-in style was auto-copied on first edit: update name/note/gallery in-place without destroying active slider."""
+        s = self.model.current
+        self._btn_delete.setVisible(not s.is_builtin)
+        if hasattr(self, "_builtin_note") and self._builtin_note is not None:
+            self._builtin_note.setVisible(s.is_builtin)
+        if hasattr(self, "_name_ed") and self._name_ed is not None and not self._name_ed.hasFocus():
+            self._name_ed.blockSignals(True)
+            self._name_ed.setText(s.name)
+            self._name_ed.blockSignals(False)
+        self._sync_gallery()
+        self._refresh_active_thumbnail()
+
+    def _refresh_active_thumbnail(self) -> None:
         s = self.model.current
         head_img = Still.head(s, 64)
         self._header_icon.setPixmap(QPixmap.fromImage(head_img).scaled(32, 32, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
         self.setWindowIcon(QIcon(QPixmap.fromImage(Still.app_icon(s, 128))))
 
+        entry = self._gallery_cards.get(s.id)
+        if entry is not None:
+            _btn, pic, lbl = entry
+            pic.setPixmap(Thumbs.pixmap(s).scaled(72, 72, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            lbl.setText(s.name)
+
+    def _on_style_structure_changed(self) -> None:
+        """Full sync when switching styles, promoting a built-in, or toggling structural dropdowns."""
+        s = self.model.current
         self._bones_btn.setEnabled(s.animal is not Animal.PICTURE)
         if s.animal is Animal.PICTURE:
             self.stage.bones = False
@@ -506,13 +671,16 @@ class StudioWindow(QMainWindow):
         self._btn_delete.setVisible(not s.is_builtin)
 
         self._sync_header_and_cursor()
-        self._rebuild_style_tab()
-        self._rebuild_gallery()
+        self._rebuild_style_tab(preserve_scroll=True)
+        self._sync_gallery()
+        self._refresh_active_thumbnail()
+        self.stage.update()
 
-    def _rebuild_style_tab(self) -> None:
-        self._rebuilding = True
+    def _rebuild_style_tab(self, preserve_scroll: bool = True) -> None:
         s = self.model.current
         pic = s.animal is Animal.PICTURE
+        vbar = self._style_scroll.verticalScrollBar()
+        saved_scroll = vbar.value() if preserve_scroll else 0
 
         old = self._style_scroll.takeWidget()
         if old is not None:
@@ -520,7 +688,7 @@ class StudioWindow(QMainWindow):
 
         w = QWidget()
         v = QVBoxLayout(w)
-        v.setContentsMargins(14, 14, 14, 14)
+        v.setContentsMargins(14, 12, 14, 14)
         v.setSpacing(8)
 
         def section(txt: str) -> None:
@@ -531,7 +699,7 @@ class StudioWindow(QMainWindow):
         def add_row(label: str, widget: QWidget) -> None:
             h = QHBoxLayout()
             lbl = QLabel(label)
-            lbl.setFixedWidth(96)
+            lbl.setFixedWidth(94)
             h.addWidget(lbl)
             h.addWidget(widget, 1)
             v.addLayout(h)
@@ -545,7 +713,7 @@ class StudioWindow(QMainWindow):
             v.addLayout(h)
 
         def add_slider(label: str, attr: str, lo: float, hi: float) -> None:
-            sl = QSlider(Qt.Orientation.Horizontal)
+            sl = NoWheelSlider(Qt.Orientation.Horizontal)
             sl.setRange(0, 100)
             val = getattr(s, attr)
             sl.setValue(int(round((val - lo) / (hi - lo) * 100)))
@@ -554,17 +722,19 @@ class StudioWindow(QMainWindow):
             )
             add_row(label, sl)
 
-        # Name
+        # Name (updates live as user types)
         name_ed = QLineEdit(s.name)
-        name_ed.editingFinished.connect(lambda: self.model.edit(lambda st: setattr(st, "name", name_ed.text().strip() or st.name)))
+        name_ed.textEdited.connect(lambda txt: self.model.edit(lambda st: setattr(st, "name", txt.strip() or st.name)))
+        self._name_ed = name_ed
         add_row("Name", name_ed)
-        if s.is_builtin:
-            note = QLabel("Change anything to start your own copy.")
-            note.setStyleSheet("color: #666666; font-size: 11px;")
-            v.addWidget(note)
+        note = QLabel("Change anything to start your own copy.")
+        note.setStyleSheet("color: #666666; font-size: 11px;")
+        note.setVisible(s.is_builtin)
+        self._builtin_note = note
+        v.addWidget(note)
 
         # Character
-        char_cb = QComboBox()
+        char_cb = NoWheelComboBox()
         for a in ANIMAL_LIST:
             char_cb.addItem(a.label, a)
         char_cb.setCurrentIndex(ANIMAL_LIST.index(s.animal))
@@ -580,29 +750,47 @@ class StudioWindow(QMainWindow):
                     st.fluff = 2.4
                 elif old_a is Animal.FOX:
                     st.fluff = 1.0
-            self.model.edit(_apply)
+            self.model.edit(_apply, structural=True)
 
         char_cb.currentIndexChanged.connect(_on_animal)
         add_row("Character", char_cb)
 
         if pic:
+            em_row = QHBoxLayout()
             emoji_ed = QLineEdit(s.emoji)
             emoji_ed.setMaxLength(4)
-            emoji_ed.editingFinished.connect(
-                lambda: self.model.edit(lambda st: (setattr(st, "emoji", emoji_ed.text().strip() or "🐸"), setattr(st, "image_file", None)))
+            emoji_ed.setFixedWidth(64)
+            emoji_ed.textEdited.connect(
+                lambda txt: self.model.edit(lambda st: (setattr(st, "emoji", txt.strip() or "🐸"), setattr(st, "image_file", None)))
             )
-            add_row("Emoji", emoji_ed)
+            em_btn = QPushButton("Emoji list")
+            em_btn.setProperty("class", "pill")
+            em_btn.clicked.connect(lambda: EmojiPickerDialog(
+                lambda em: (
+                    emoji_ed.setText(em),
+                    self.model.edit(lambda st: (setattr(st, "emoji", em), setattr(st, "image_file", None))),
+                ),
+                self,
+            ).exec())
+            em_row.addWidget(emoji_ed)
+            em_row.addWidget(em_btn)
+            em_row.addStretch(1)
+            em_wrap = QWidget()
+            em_wrap.setLayout(em_row)
+            em_row.setContentsMargins(0, 0, 0, 0)
+            add_row("Emoji", em_wrap)
+
             pic_btn = QPushButton("Use my own picture…")
             pic_btn.setProperty("class", "pill")
             pic_btn.clicked.connect(self._pick_picture)
             v.addWidget(pic_btn)
         else:
             section("Coat")
-            pat_cb = QComboBox()
+            pat_cb = NoWheelComboBox()
             for pt in PATTERN_LIST:
                 pat_cb.addItem(pt.label, pt)
             pat_cb.setCurrentIndex(PATTERN_LIST.index(s.pattern))
-            pat_cb.currentIndexChanged.connect(lambda idx: self.model.edit(lambda st: setattr(st, "pattern", PATTERN_LIST[idx])))
+            pat_cb.currentIndexChanged.connect(lambda idx: self.model.edit(lambda st: setattr(st, "pattern", PATTERN_LIST[idx]), structural=True))
             add_row("Pattern", pat_cb)
 
             add_color("Main colour", "fur")
@@ -630,21 +818,21 @@ class StudioWindow(QMainWindow):
                 add_slider("Tail fluff", "fluff", 0.8, 3.0)
 
             section("Extras")
-            acc_cb = QComboBox()
+            acc_cb = NoWheelComboBox()
             for ac in ACCESSORY_LIST:
                 acc_cb.addItem(ac.label, ac)
             acc_cb.setCurrentIndex(ACCESSORY_LIST.index(s.accessory))
-            acc_cb.currentIndexChanged.connect(lambda idx: self.model.edit(lambda st: setattr(st, "accessory", ACCESSORY_LIST[idx])))
+            acc_cb.currentIndexChanged.connect(lambda idx: self.model.edit(lambda st: setattr(st, "accessory", ACCESSORY_LIST[idx]), structural=True))
             add_row("Wearing", acc_cb)
 
             if s.accessory is not Accessory.NONE or s.pattern.value >= 6:
                 add_color("Its colour", "accessory_color")
 
-            pow_cb = QComboBox()
+            pow_cb = NoWheelComboBox()
             for pw in POWER_LIST:
                 pow_cb.addItem(pw.label, pw)
             pow_cb.setCurrentIndex(POWER_LIST.index(s.power))
-            pow_cb.currentIndexChanged.connect(lambda idx: self.model.edit(lambda st: setattr(st, "power", POWER_LIST[idx])))
+            pow_cb.currentIndexChanged.connect(lambda idx: self.model.edit(lambda st: setattr(st, "power", POWER_LIST[idx]), structural=True))
             add_row("Power", pow_cb)
 
         section("Sticker")
@@ -653,13 +841,14 @@ class StudioWindow(QMainWindow):
 
         word_ed = QLineEdit(s.word)
         word_ed.setMaxLength(10)
-        word_ed.editingFinished.connect(lambda: self.model.edit(lambda st: setattr(st, "word", word_ed.text()[:10])))
+        word_ed.textEdited.connect(lambda txt: self.model.edit(lambda st: setattr(st, "word", txt[:10])))
         add_row("Says", word_ed)
         add_color("Hearts and stars" if s.power is Power.NONE else "Power colour", "accent")
 
         v.addStretch(1)
         self._style_scroll.setWidget(w)
-        self._rebuilding = False
+        if preserve_scroll and saved_scroll > 0:
+            QTimer.singleShot(0, lambda val=saved_scroll: self._style_scroll.verticalScrollBar().setValue(val))
 
     def _pick_picture(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -674,14 +863,14 @@ class StudioWindow(QMainWindow):
     def _build_cursor_tab(self) -> None:
         w = QWidget()
         v = QVBoxLayout(w)
-        v.setContentsMargins(14, 14, 14, 14)
+        v.setContentsMargins(14, 12, 14, 14)
         v.setSpacing(10)
 
         def add_slider(label: str, init_val: float, lo: float, hi: float, on_val: Callable[[float], None]) -> QSlider:
             h = QHBoxLayout()
             lbl = QLabel(label)
             lbl.setFixedWidth(68)
-            sl = QSlider(Qt.Orientation.Horizontal)
+            sl = NoWheelSlider(Qt.Orientation.Horizontal)
             sl.setRange(0, 100)
             sl.setValue(int(round((init_val - lo) / (hi - lo) * 100)))
             sl.valueChanged.connect(lambda iv: on_val(lo + (hi - lo) * iv / 100.0))
@@ -700,22 +889,27 @@ class StudioWindow(QMainWindow):
             v.addWidget(line)
 
         sep()
-        chk_hide = QCheckBox("Hide the normal arrow")
-        chk_hide.setChecked(self.model.set.hide_pointer)
-        chk_hide.setEnabled(self._can_hide_cursor)
-        v.addWidget(chk_hide)
+        self._chk_hide = QCheckBox("Hide the normal arrow")
+        self._chk_hide.setChecked(self.model.set.hide_pointer)
+        self._chk_hide.setEnabled(self._can_hide_cursor)
+        v.addWidget(self._chk_hide)
 
-        chk_dot = QCheckBox("Show a dot where you click")
-        chk_dot.setChecked(self.model.set.show_dot)
-        chk_dot.setEnabled(self._can_hide_cursor and self.model.set.hide_pointer)
-        chk_dot.toggled.connect(lambda on: self.model.update_setting("show_dot", on))
-        v.addWidget(chk_dot)
+        self._chk_dot = QCheckBox("Show a dot where you click")
+        self._chk_dot.setChecked(self.model.set.show_dot)
+        self._chk_dot.setEnabled(self._can_hide_cursor and self.model.set.hide_pointer)
+        self._chk_dot.toggled.connect(lambda on: self.model.update_setting("show_dot", on))
+        v.addWidget(self._chk_dot)
 
         def _toggle_hide(on: bool) -> None:
             self.model.update_setting("hide_pointer", on)
-            chk_dot.setEnabled(self._can_hide_cursor and on)
+            self._chk_dot.setEnabled(self._can_hide_cursor and on)
 
-        chk_hide.toggled.connect(_toggle_hide)
+        self._chk_hide.toggled.connect(_toggle_hide)
+
+        chk_typing = QCheckBox("Step aside while I type")
+        chk_typing.setChecked(self.model.set.hide_typing)
+        chk_typing.toggled.connect(lambda on: self.model.update_setting("hide_typing", on))
+        v.addWidget(chk_typing)
 
         chk_naps = QCheckBox("Nap when I'm away")
         chk_naps.setChecked(self.model.set.naps)
@@ -768,23 +962,48 @@ class StudioWindow(QMainWindow):
         guide.setWordWrap(True)
         v.addWidget(guide)
 
-        backend = QLabel(f"Linux session: {self._backend_label}")
-        backend.setStyleSheet("color: #666666; font-size: 11px; margin-top: 4px;")
-        backend.setWordWrap(True)
-        v.addWidget(backend)
+        hk = QLabel("Ctrl+Alt+Shift+C turns the cat on or off from anywhere (KDE).")
+        hk.setStyleSheet("color: #666666; font-size: 11px;")
+        hk.setWordWrap(True)
+        v.addWidget(hk)
+
+        self._lbl_backend = QLabel(f"Linux session: {self._backend_label}")
+        self._lbl_backend.setStyleSheet("color: #666666; font-size: 11px; margin-top: 2px;")
+        self._lbl_backend.setWordWrap(True)
+        v.addWidget(self._lbl_backend)
 
         v.addStretch(1)
         self._cursor_scroll.setWidget(w)
 
-    def _rebuild_gallery(self) -> None:
+    def _sync_gallery(self) -> None:
+        """Update gallery selection in-place when style list is unchanged; rebuild only on add/delete."""
+        ordered = list(reversed(self.model.custom)) + list(BUILTINS)
+        ids = [s.id for s in ordered]
+        sel_id = self.model.current.id
+
+        if ids == self._last_style_ids and self._gallery_cards:
+            selected_btn: Optional[QPushButton] = None
+            for sid, (btn, _pic, lbl) in self._gallery_cards.items():
+                is_sel = sid == sel_id
+                btn.setProperty("selected", "true" if is_sel else "false")
+                btn.style().unpolish(btn)
+                btn.style().polish(btn)
+                lbl.setStyleSheet(f"font-size: 11px; font-weight: {'700' if is_sel else '400'}; background: transparent;")
+                if is_sel:
+                    selected_btn = btn
+            if selected_btn is not None:
+                QTimer.singleShot(0, lambda b=selected_btn: self._gal_scroll.ensureWidgetVisible(b, 40, 0))
+            return
+
+        saved_h = self._gal_scroll.horizontalScrollBar().value()
+        self._last_style_ids = ids
+        self._gallery_cards.clear()
         while self._gal_layout.count():
             item = self._gal_layout.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
 
-        ordered = list(reversed(self.model.custom)) + list(BUILTINS)
-        sel_id = self.model.current.id
-        selected_btn: Optional[QPushButton] = None
+        selected_btn = None
         for s in ordered:
             btn = QPushButton()
             btn.setProperty("class", "galleryCard")
@@ -792,6 +1011,7 @@ class StudioWindow(QMainWindow):
             btn.setProperty("selected", "true" if is_sel else "false")
             btn.setFixedSize(88, 102)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
             bv = QVBoxLayout(btn)
             bv.setContentsMargins(4, 4, 4, 4)
@@ -809,8 +1029,12 @@ class StudioWindow(QMainWindow):
 
             btn.clicked.connect(lambda checked=False, sid=s.id: self.model.select(sid))
             self._gal_layout.addWidget(btn)
+            self._gallery_cards[s.id] = (btn, pic, lbl)
             if is_sel:
                 selected_btn = btn
         self._gal_layout.addStretch(1)
+
         if selected_btn is not None:
             QTimer.singleShot(0, lambda b=selected_btn: self._gal_scroll.ensureWidgetVisible(b, 40, 0))
+        elif saved_h > 0:
+            QTimer.singleShot(0, lambda val=saved_h: self._gal_scroll.horizontalScrollBar().setValue(val))
